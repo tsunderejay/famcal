@@ -56,6 +56,9 @@ struct Cli {
 /// Shared options for the non-event read commands.
 #[derive(clap::Args, Debug)]
 struct KindArgs {
+    /// Only entries matching this text (title/content/items/comments).
+    #[arg(value_name = "QUERY")]
+    query: Option<String>,
     /// Only entries on/after this date (YYYY-MM-DD, `today`, `tomorrow`).
     #[arg(long, value_name = "DATE")]
     from: Option<String>,
@@ -475,7 +478,38 @@ fn format_occurrence(o: &Occurrence) -> String {
     if let Some(reminders) = &o.reminders {
         line += &format!("\n  remind: {}", decode_reminders(reminders));
     }
+    if !o.photos.is_empty() {
+        line += &format!("\n  photos: {}", o.photos.len());
+    }
+    if o.birthday_alert.is_some() || o.birthday_notify.is_some() {
+        let mut bits = Vec::new();
+        if let Some(a) = &o.birthday_alert {
+            bits.push(format!("alert {a}"));
+        }
+        if let Some(n) = &o.birthday_notify {
+            bits.push(format!("notify {n}"));
+        }
+        line += &format!("\n  birthday: {}", bits.join("; "));
+    }
+    for c in &o.comments {
+        line += &format!("\n  comment: {}", comment_line(c));
+    }
     line
+}
+
+fn comment_line(c: &Comment) -> String {
+    let mut meta = Vec::new();
+    if let Some(a) = &c.author {
+        meta.push(a.clone());
+    }
+    if let Some(t) = &c.time {
+        meta.push(t.clone());
+    }
+    if meta.is_empty() {
+        c.text.clone()
+    } else {
+        format!("{} ({})", c.text, meta.join(" "))
+    }
 }
 
 /// Humanize the portal's negative `d:h:m` alarm offsets
@@ -592,6 +626,9 @@ fn print_entry_human(e: &Entry) {
     for item in &e.items {
         print_item_human(item, 2);
     }
+    for c in &e.comments {
+        println!("  comment: {}", comment_line(c));
+    }
 }
 
 fn print_entries(entries: &[Entry], json: bool, empty_msg: &str) -> Result<(), String> {
@@ -633,7 +670,13 @@ fn run_kind(cli: &Cli, kind: &str, args: &KindArgs, today: NaiveDate) -> Result<
         }
     }
     let loaded = load_entries(&entries_path(cli))?;
-    let entries = entries_of_kind(&loaded.entries_by_day, kind, from, to);
+    let entries = entries_of_kind(
+        &loaded.entries_by_day,
+        kind,
+        from,
+        to,
+        args.query.as_deref().unwrap_or(""),
+    );
     let empty_msg = match kind {
         "shopping" => "No shopping lists",
         "task" => "No tasks",
@@ -1616,6 +1659,49 @@ fn run_doctor(cli: &Cli, args: &DoctorArgs) -> Result<(), String> {
     } else {
         push("images", "PASS", "disabled by config".into());
     }
+    if toggles.images {
+        let photo_dir = entries_path(cli)
+            .parent()
+            .map(|p| p.join("photos"))
+            .unwrap_or_else(|| std::path::PathBuf::from("photos"));
+        let refs = load_cache(&cache_path(cli))
+            .map(|c| {
+                let mut seen: Vec<&String> = Vec::new();
+                for ev in c.events_by_day.values().flatten() {
+                    for ph in &ev.photos {
+                        if !seen.contains(&ph) {
+                            seen.push(ph);
+                        }
+                    }
+                }
+                seen.len()
+            })
+            .unwrap_or(0);
+        let files = std::fs::read_dir(&photo_dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| e.path().is_file())
+                    .count()
+            })
+            .unwrap_or(0);
+        if refs == 0 {
+            push("event photos", "PASS", "none referenced by events".into());
+        } else if files >= refs {
+            push(
+                "event photos",
+                "PASS",
+                format!("{files} photo file(s) for {refs} referenced"),
+            );
+        } else {
+            push(
+                "event photos",
+                "WARN",
+                format!("{files}/{refs} photo(s) pulled (run `famcal sync`)"),
+            );
+        }
+    } else {
+        push("event photos", "PASS", "disabled by config".into());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1874,6 +1960,13 @@ fn run_sync(cli: &Cli, args: &SyncArgs) -> Result<(), String> {
                 "famcal: updated {} image(s) in {}",
                 outcome.images_count,
                 outcome.images_dir.display()
+            );
+        }
+        if outcome.photos_changed {
+            println!(
+                "famcal: updated {} photo(s) in {}",
+                outcome.photos_count,
+                outcome.photos_dir.display()
             );
         }
         if outcome.committed {

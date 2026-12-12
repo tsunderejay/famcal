@@ -156,7 +156,8 @@ pub fn route(
             if (from_raw.is_some() && from.is_none()) || (to_raw.is_some() && to.is_none()) {
                 return json_err(400, "invalid from/to date");
             }
-            let occs = entries_of_kind(&entries.entries_by_day, kind, from, to);
+            let q = query_get(query, "q").unwrap_or("");
+            let occs = entries_of_kind(&entries.entries_by_day, kind, from, to, q);
             json_ok(&serde_json::to_value(occs).unwrap_or(Value::Null))
         }
         "/status" => json_ok(&json!({
@@ -227,6 +228,50 @@ pub fn run(host: &str, port: u16, cache_path: &Path, entries_path: &Path) -> Res
                 (
                     404,
                     br#"{"error":"unknown image"}"#.to_vec(),
+                    "application/json",
+                )
+            };
+            let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], ct.as_bytes())
+                .expect("static header");
+            let response = tiny_http::Response::from_data(bytes)
+                .with_status_code(status)
+                .with_header(header);
+            let _ = req.respond(response);
+            continue;
+        }
+        if let Some(name) = path.strip_prefix("/photos/") {
+            let valid_name = !name.is_empty()
+                && !name.contains('/')
+                && !name.contains("..")
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+                && (name.ends_with(".jpg") || name.ends_with(".png"));
+            let photo_dir = entries_path
+                .parent()
+                .map(|p| p.join("photos"))
+                .unwrap_or_else(|| std::path::PathBuf::from("photos"));
+            let (status, bytes, ct) = if valid_name {
+                match std::fs::read(photo_dir.join(name)) {
+                    Ok(b) => (
+                        200,
+                        b,
+                        if name.ends_with(".png") {
+                            "image/png"
+                        } else {
+                            "image/jpeg"
+                        },
+                    ),
+                    Err(_) => (
+                        404,
+                        br#"{"error":"photo not found"}"#.to_vec(),
+                        "application/json",
+                    ),
+                }
+            } else {
+                (
+                    404,
+                    br#"{"error":"unknown photo"}"#.to_vec(),
                     "application/json",
                 )
             };

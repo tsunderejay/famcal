@@ -114,6 +114,10 @@ mod tests {
             content: None,
             reminders: None,
             id: None,
+            photos: Vec::new(),
+            birthday_alert: None,
+            birthday_notify: None,
+            comments: Vec::new(),
         }
     }
 

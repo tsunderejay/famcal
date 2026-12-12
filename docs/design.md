@@ -140,7 +140,11 @@ render was saved only to ephemeral `/tmp/opencode/famcal-full.*`.
   the web bundle — mobile-app territory). ICS sync was *removed*
   rather than ported (no `--source` flag; API-only), while `.ics`
   export was added for subscription feeds. Photo upload is exposed
-  (`--photo` via `uploadFile`, verified live).
+  (`--photo` via `uploadFile`, verified live), and photo *reading* was
+  added later (`dataSpareField4_webUrl` paths cached + pulled to
+  `<cache>/photos/` under the images toggle). Comments are captured
+  tolerantly (no live sample with comments existed to fixture against);
+  comment *writing* endpoints remain unknown.
 - **Fidelity limits:** occurrence-scoped edits/deletes don't exist
   upstream; portal events have no location field (the cache `location`
   only ever came from ICS); color/member mappings to other calendar

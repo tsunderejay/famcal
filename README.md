@@ -107,7 +107,8 @@ systemd timers were switched and the Python deleted. The owner
 spot-checked each stage live (including creating/deleting real events
 at their request) before authorizing the next.
 
-Status: v0.4.0 — event gets (incl. notes/reminders), read commands for every
+Status: v0.5.0 — event gets (incl. notes/reminders/photos/comments/birthday
+alerts), read commands for every
 other calendar group (shopping/task/memo/trip/recipes), the API sync,
 event writes with photo attach (`add`/`edit`/`remove`, verified by live
 create→edit→delete round-trips), `notify`, `members`, `.ics` export,

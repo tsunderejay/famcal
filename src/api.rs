@@ -460,6 +460,40 @@ pub fn normalize_occurrence(entry: &Value, detail: Option<&Value>) -> Option<Eve
         .and_then(|v| v.as_str())
         .map(|s| s.trim().chars().take(64).collect::<String>())
         .filter(|s| !s.is_empty() && s != "0:0:0");
+    // Photos: prefer the parallel _webUrl list (downloadable paths),
+    // fall back to space-joined file keys in dataSpareField4.
+    let photos: Vec<String> = match merged.get("dataSpareField4_webUrl") {
+        Some(Value::Array(list)) => list
+            .iter()
+            .take(20)
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().chars().take(300).collect::<String>())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            vec![s.trim().chars().take(300).collect::<String>()]
+        }
+        _ => merged
+            .get("dataSpareField4")
+            .and_then(|v| v.as_str())
+            .map(|s| {
+                s.split_whitespace()
+                    .take(20)
+                    .map(|x| x.chars().take(300).collect::<String>())
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
+    let birthday_alert = merged
+        .get("birtydayAlert")
+        .and_then(scalar_string)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().chars().take(32).collect::<String>());
+    let birthday_notify = merged
+        .get("birthdayNotify")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().chars().take(300).collect::<String>())
+        .filter(|s| !s.is_empty());
     Some(Event {
         title,
         start: start_str,
@@ -469,6 +503,10 @@ pub fn normalize_occurrence(entry: &Value, detail: Option<&Value>) -> Option<Eve
         content,
         reminders,
         id: entry_id_of(&merged),
+        photos,
+        birthday_alert,
+        birthday_notify,
+        comments: crate::cache::clean_comments(merged.get("comments")),
     })
 }
 
@@ -696,6 +734,7 @@ pub fn normalize_entry(kind: &str, entry: &Value, detail: Option<&Value>) -> Opt
         status: numeric_i64(merged.get("tskStatus")),
         priority: numeric_i64(merged.get("tskPriorityIndex")).filter(|p| *p != 0),
         items,
+        comments: crate::cache::clean_comments(merged.get("comments")),
     })
 }
 

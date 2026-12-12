@@ -42,6 +42,98 @@ pub struct Event {
     /// caches written before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// Photo references (`dataSpareField4_webUrl` paths or file keys).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub photos: Vec<String>,
+    /// Birthday alert lead as the portal stores it (`birtydayAlert`).
+    #[serde(
+        default,
+        rename = "birthdayAlert",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub birthday_alert: Option<String>,
+    /// Birthday notification recipients as stored upstream.
+    #[serde(
+        default,
+        rename = "birthdayNotify",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub birthday_notify: Option<String>,
+    /// Comments attached to the event, when the portal carries any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<Comment>,
+}
+
+/// One comment on an event/memo (tolerant capture of portal shapes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Comment {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<String>,
+}
+
+/// Clean a portal `comments` value (array of objects/strings) into
+/// bounded Comment records; anything unrecognized is skipped.
+pub fn clean_comments(v: Option<&serde_json::Value>) -> Vec<Comment> {
+    let Some(list) = v.and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in list.iter().take(20) {
+        if let Some(s) = item.as_str() {
+            let text: String = s.trim().chars().take(1000).collect();
+            if !text.is_empty() {
+                out.push(Comment {
+                    text,
+                    author: None,
+                    time: None,
+                });
+            }
+            continue;
+        }
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let text = ["content", "text", "comment", "dataContent"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(|t| t.as_str()))
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(1000)
+            .collect::<String>();
+        if text.is_empty() {
+            continue;
+        }
+        let pick = |keys: &[&str]| -> Option<String> {
+            for k in keys {
+                match obj.get(*k) {
+                    Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+                        return Some(s.trim().chars().take(300).collect())
+                    }
+                    Some(serde_json::Value::Number(n)) => return Some(n.to_string()),
+                    _ => continue,
+                }
+            }
+            None
+        };
+        out.push(Comment {
+            text,
+            author: pick(&[
+                "author",
+                "userName",
+                "nickName",
+                "userID",
+                "userId",
+                "email",
+                "createUserID",
+            ]),
+            time: pick(&["time", "createTime", "dataCreateTime", "showTime"]),
+        });
+    }
+    out
 }
 
 /// One event occurrence flattened with its day — the CLI's output unit.
@@ -60,6 +152,22 @@ pub struct Occurrence {
     pub reminders: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub photos: Vec<String>,
+    #[serde(
+        default,
+        rename = "birthdayAlert",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub birthday_alert: Option<String>,
+    #[serde(
+        default,
+        rename = "birthdayNotify",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub birthday_notify: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<Comment>,
 }
 
 impl Occurrence {
@@ -74,6 +182,10 @@ impl Occurrence {
             content: ev.content.clone(),
             reminders: ev.reminders.clone(),
             id: ev.id.clone(),
+            photos: ev.photos.clone(),
+            birthday_alert: ev.birthday_alert.clone(),
+            birthday_notify: ev.birthday_notify.clone(),
+            comments: ev.comments.clone(),
         }
     }
 }
@@ -119,6 +231,8 @@ pub struct EntryData {
     pub priority: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<EntryItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<Comment>,
 }
 
 /// A non-event entry flattened with its day — the CLI output unit for
@@ -142,6 +256,8 @@ pub struct Entry {
     pub priority: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<EntryItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<Comment>,
 }
 
 impl Entry {
@@ -158,6 +274,7 @@ impl Entry {
             status: d.status,
             priority: d.priority,
             items: d.items.clone(),
+            comments: d.comments.clone(),
         }
     }
 }
@@ -313,6 +430,26 @@ fn clean_event(v: &serde_json::Value) -> Option<Event> {
     let id = clean_scalar_string(obj.get("id"))
         .filter(|s| !s.is_empty())
         .map(|s: String| s.chars().take(80).collect::<String>());
+    let photos = obj
+        .get("photos")
+        .and_then(|t| t.as_array())
+        .map(|list| {
+            list.iter()
+                .take(20)
+                .filter_map(|x| x.as_str())
+                .map(|s| s.trim().chars().take(300).collect::<String>())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<String>>()
+        })
+        .unwrap_or_default();
+    let birthday_alert = clean_scalar_string(obj.get("birthdayAlert"))
+        .filter(|s| !s.trim().is_empty())
+        .map(|s: String| s.trim().chars().take(32).collect::<String>());
+    let birthday_notify = obj
+        .get("birthdayNotify")
+        .and_then(|t| t.as_str())
+        .map(|s| s.trim().chars().take(300).collect::<String>())
+        .filter(|s| !s.is_empty());
     Some(Event {
         title,
         start: clean_time("start"),
@@ -322,6 +459,10 @@ fn clean_event(v: &serde_json::Value) -> Option<Event> {
         content,
         reminders,
         id,
+        photos,
+        birthday_alert,
+        birthday_notify,
+        comments: clean_comments(obj.get("comments")),
     })
 }
 
@@ -489,6 +630,7 @@ fn clean_entry(v: &serde_json::Value) -> Option<EntryData> {
         status: clean_i64(obj.get("status")),
         priority: clean_i64(obj.get("priority")).filter(|p| *p != 0),
         items,
+        comments: clean_comments(obj.get("comments")),
     })
 }
 
@@ -713,6 +855,9 @@ pub fn search(
                     .as_deref()
                     .map(|c| c.to_lowercase().contains(&q))
                     .unwrap_or(false)
+                || o.comments
+                    .iter()
+                    .any(|c| c.text.to_lowercase().contains(&q))
         })
         .collect()
 }
@@ -736,11 +881,34 @@ pub fn flatten_entries(by_day: &BTreeMap<String, Vec<EntryData>>) -> Vec<Entry> 
 
 /// Entries of one `kind` (`shopping`, `task`, `memo`, `trip`, `recipes`)
 /// optionally bounded to `[from, to]` (either side may be `None`).
+fn item_matches_query(item: &EntryItem, q: &str) -> bool {
+    item.title.to_lowercase().contains(q) || item.children.iter().any(|c| item_matches_query(c, q))
+}
+
+/// Case-insensitive substring match over an entry's title, content,
+/// item titles (recursive), and comment texts. Empty query matches all.
+pub fn entry_matches_query(e: &Entry, q: &str) -> bool {
+    let q = q.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    e.title.to_lowercase().contains(&q)
+        || e.content
+            .as_deref()
+            .map(|c| c.to_lowercase().contains(&q))
+            .unwrap_or(false)
+        || e.items.iter().any(|i| item_matches_query(i, &q))
+        || e.comments
+            .iter()
+            .any(|c| c.text.to_lowercase().contains(&q))
+}
+
 pub fn entries_of_kind(
     by_day: &BTreeMap<String, Vec<EntryData>>,
     kind: &str,
     from: Option<NaiveDate>,
     to: Option<NaiveDate>,
+    query: &str,
 ) -> Vec<Entry> {
     let lo = from.map(date_key);
     let hi = to.map(date_key);
@@ -749,6 +917,7 @@ pub fn entries_of_kind(
         .filter(|e| e.kind == kind)
         .filter(|e| lo.as_ref().map(|l| &e.date >= l).unwrap_or(true))
         .filter(|e| hi.as_ref().map(|h| &e.date <= h).unwrap_or(true))
+        .filter(|e| entry_matches_query(e, query))
         .collect()
 }
 
@@ -909,22 +1078,32 @@ mod tests {
               }}"#,
         );
         assert_eq!(c.total(), 2);
-        let shop = entries_of_kind(&c.entries_by_day, "shopping", None, None);
+        let shop = entries_of_kind(&c.entries_by_day, "shopping", None, None, "");
         assert_eq!(shop.len(), 1);
         assert_eq!(shop[0].items.len(), 2);
         assert_eq!(shop[0].items[0].done, None);
         assert_eq!(shop[0].items[1].done, Some(true));
         assert_eq!(shop[0].items[1].children[0].done, Some(false));
-        let notes = entries_of_kind(&c.entries_by_day, "memo", None, None);
+        let notes = entries_of_kind(&c.entries_by_day, "memo", None, None, "");
         assert_eq!(notes[0].content.as_deref(), Some("call plumber"));
         let d = NaiveDate::parse_from_str("2026-12-21", "%Y-%m-%d").unwrap();
         assert_eq!(
-            entries_of_kind(&c.entries_by_day, "shopping", Some(d), None).len(),
+            entries_of_kind(&c.entries_by_day, "shopping", Some(d), None, "").len(),
             0
         );
         assert_eq!(
-            entries_of_kind(&c.entries_by_day, "trip", None, None).len(),
+            entries_of_kind(&c.entries_by_day, "trip", None, None, "").len(),
             0
+        );
+        assert_eq!(
+            entries_of_kind(&c.entries_by_day, "shopping", None, None, "milk").len(),
+            1,
+            "query matches item titles"
+        );
+        assert_eq!(
+            entries_of_kind(&c.entries_by_day, "memo", None, None, "PLUMBER").len(),
+            1,
+            "query is case-insensitive over content"
         );
     }
 

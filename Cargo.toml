@@ -1,6 +1,6 @@
 [package]
 name = "famcal"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "FamCal CLI: sync events from the FamCal portal API into a local JSON cache and query them (today/next/upcoming/search) for scripts"

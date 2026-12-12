@@ -234,7 +234,18 @@ this daily-check equivalent every 15 minutes.
 Event JSON/human output now also carries portal `dataContent` as
 `content` (indented note lines in human output) and `evAlarmsString`
 as `reminders` (decoded to e.g. `30m before` in human output; omitted
-when unset/`0:0:0`). `search` matches content too.
+when unset/`0:0:0`). `search` matches content and comment texts too.
+Birthday/anniversary events additionally carry `birthdayAlert` +
+`birthdayNotify` when the portal sets them. Event photos are listed
+in `photos` (portal `_webUrl` paths) and, when `groups.images` is on,
+downloaded to `<cache>/photos/` during sync (additive cache — deleting
+an event doesn't garbage-collect its pulled photos) and served at
+`/photos/<file>` by `serve`. Comments on events/memos are captured
+(`comments: [{text, author?, time?}]`) and shown indented in human
+output. The kind commands (`shopping`, `tasks`, `notes`, `trips`,
+`recipes`) accept an optional positional QUERY matched
+case-insensitively over title/content/items/comments (`serve`:
+`?q=` on those routes).
 
 ## Writing events
 
@@ -294,7 +305,7 @@ exists for subscriptions; see “More commands” below.)
 
 ## Status and roadmap
 
-Done (v0.1.0–0.3.0): cache model + get commands (`today`, `next`, `upcoming`,
+Done (v0.1.0–0.5.0): cache model + get commands (`today`, `next`, `upcoming`,
 `on`, `between`, `search`, `status`), read commands for every other
 calendar group (`shopping`, `tasks`, `notes`, `trips`, `recipes` from
 `lists.json`), portal-API sync port (credentials, month chunks,

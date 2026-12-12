@@ -28,6 +28,9 @@ pub struct SyncOutcome {
     pub images_changed: bool,
     pub images_count: usize,
     pub images_dir: PathBuf,
+    pub photos_changed: bool,
+    pub photos_count: usize,
+    pub photos_dir: PathBuf,
     pub committed: bool,
 }
 
@@ -303,6 +306,80 @@ pub fn pull_images(client: &mut FamCalClient, dir: &Path) -> Result<(Vec<PathBuf
     store_images(dir, &items)
 }
 
+fn sanitize_photo_name(reference: &str, ext: &str) -> String {
+    let base = reference.rsplit('/').next().unwrap_or("");
+    let stem_raw = base.split('.').next().unwrap_or("");
+    let stem: String = stem_raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if stem.is_empty() || stem == "." || stem == ".." {
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for b in reference.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        format!("photo-{hash:016x}.{ext}")
+    } else {
+        format!("{stem}.{ext}")
+    }
+}
+
+/// Store downloaded event photos under `dir`, named by sanitized
+/// reference basename + detected extension. Returns (changed, valid).
+pub fn store_photos(
+    dir: &Path,
+    items: &[(String, Vec<u8>)],
+) -> Result<(Vec<PathBuf>, usize), String> {
+    let mut changed_paths = Vec::new();
+    let mut count = 0usize;
+    for (reference, blob) in items {
+        let Some((_w, _h, kind)) = image_dims(blob) else {
+            continue;
+        };
+        count += 1;
+        let ext = if kind == "png" { "png" } else { "jpg" };
+        let path = dir.join(sanitize_photo_name(reference, ext));
+        let existing = std::fs::read(&path).unwrap_or_default();
+        if existing != *blob {
+            write_atomic_bytes(blob, &path)?;
+            changed_paths.push(path);
+        }
+    }
+    Ok((changed_paths, count))
+}
+
+/// Download every photo referenced by `by_day` events into
+/// `<cache>/photos/`. Unchanged files are not rewritten.
+pub fn pull_event_photos(
+    client: &mut FamCalClient,
+    dir: &Path,
+    by_day: &BTreeMap<String, Vec<Event>>,
+) -> Result<(Vec<PathBuf>, usize), String> {
+    let mut refs: Vec<String> = Vec::new();
+    for ev in by_day.values().flatten() {
+        for photo in &ev.photos {
+            if !refs.contains(photo) {
+                refs.push(photo.clone());
+            }
+        }
+    }
+    let mut items = Vec::new();
+    for reference in &refs {
+        match client.fetch_image_bytes(reference) {
+            Ok(blob) => items.push((reference.clone(), blob)),
+            Err(e) => eprintln!("famcal: WARNING photo download failed ({e}); skipping"),
+        }
+    }
+    store_photos(dir, &items)
+}
+
 fn count_image_files(dir: &Path) -> usize {
     std::fs::read_dir(dir)
         .map(|rd| {
@@ -366,7 +443,26 @@ pub fn run_api_sync(
         (Vec::new(), 0)
     };
     let images_changed = !image_paths.is_empty();
-    let committed = if autocommit && (changed || lists_changed || images_changed) {
+    let photos_dir = entries_out_path
+        .parent()
+        .map(|p| p.join("photos"))
+        .unwrap_or_else(|| PathBuf::from("photos"));
+    let (photo_paths, photos_count) = if groups.images {
+        match pull_event_photos(&mut client, &photos_dir, &by_day) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!(
+                    "famcal: WARNING event photo sync failed (caches themselves succeeded): {e}"
+                );
+                (Vec::new(), 0)
+            }
+        }
+    } else {
+        (Vec::new(), 0)
+    };
+    let photos_changed = !photo_paths.is_empty();
+    let committed = if autocommit && (changed || lists_changed || images_changed || photos_changed)
+    {
         let mut paths: Vec<&Path> = Vec::new();
         if changed {
             paths.push(out_path);
@@ -375,6 +471,9 @@ pub fn run_api_sync(
             paths.push(entries_out_path);
         }
         for p in &image_paths {
+            paths.push(p.as_path());
+        }
+        for p in &photo_paths {
             paths.push(p.as_path());
         }
         match autocommit_paths(&paths, total) {
@@ -400,6 +499,9 @@ pub fn run_api_sync(
         images_changed,
         images_count,
         images_dir,
+        photos_changed,
+        photos_count,
+        photos_dir,
         committed,
     })
 }
@@ -440,6 +542,10 @@ mod tests {
                 content: None,
                 reminders: None,
                 id: None,
+                photos: Vec::new(),
+                birthday_alert: None,
+                birthday_notify: None,
+                comments: Vec::new(),
             }],
         );
         m
@@ -541,6 +647,7 @@ mod tests {
                     priority: None,
                     children: Vec::new(),
                 }],
+                comments: Vec::new(),
             }],
         );
         assert!(!entries_cache_unchanged(&out, &by_day));
