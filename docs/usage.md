@@ -151,6 +151,19 @@ caches are auto-committed there (`--no-autocommit` skips). The `--json`
 summary reports both files, e.g. `{"changed": true, "count": 22, ...,
 "lists_changed": true, "lists_count": 2, "lists_days": 2, ...}`.
 
+Retries/backoff: the portal has no structured rate-limit code (always
+HTTP 200 with `data.sign`/`data.msg`; limits surface only as sign=0
+with a “limit” message, and no `Retry-After` header was observed). The
+client therefore retries GETs up to 4 attempts and writes up to 3
+(connect errors and HTTP 429 only — never ambiguous failures that
+might have been processed) with exponential backoff (500ms doubling +
+jitter, or `Retry-After` capped at 60s), and GETs also retry
+limit-signalled responses. Exhausted retries append "(after N
+attempts)" to the error. Server-side create quotas (observed as
+“eventID is exceed the limit” on all creates) outlast any in-command
+backoff — failed syncs keep the previous caches and the timers retry
+on their next tick.
+
 ### Credentials
 
 Precedence per field: `$FAMCAL_EMAIL`/`$FAMCAL_PASSWORD`, then the

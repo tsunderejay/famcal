@@ -1268,6 +1268,58 @@ pub struct FamCalClient {
     http: reqwest::blocking::Client,
 }
 
+/// Retry classification for one HTTP attempt. The portal has no
+/// structured rate-limit code (always HTTP 200 + `sign`/`msg`, no
+/// `Retry-After` observed), so limits are detected by message text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryKind {
+    Never,
+    GetOnly,
+    Always,
+}
+
+struct ReqFailure {
+    message: String,
+    kind: RetryKind,
+    retry_after: Option<StdDuration>,
+}
+
+/// Exponential backoff (500ms doubling + <250ms jitter), honouring a
+/// `Retry-After` hint capped at 60s.
+pub(crate) fn retry_delay(attempt: u32, retry_after: Option<StdDuration>) -> StdDuration {
+    if let Some(d) = retry_after {
+        return d.min(StdDuration::from_secs(60));
+    }
+    let base_ms = 500u64 << (attempt.saturating_sub(1).min(5));
+    let jitter_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.subsec_nanos() % 250) as u64)
+        .unwrap_or(0);
+    StdDuration::from_millis(base_ms + jitter_ms)
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<StdDuration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(StdDuration::from_secs)
+}
+
+/// Business-limit signal in a parsed response: `sign="0"` with a
+/// limit message (the only limit channel this API exposes).
+pub(crate) fn is_limit_sign(v: &Value) -> bool {
+    if find_key(v, "sign").and_then(scalar_string).as_deref() != Some("0") {
+        return false;
+    }
+    ["msg", "message", "error"].iter().any(|k| {
+        find_key(v, k)
+            .and_then(scalar_string)
+            .map(|m| m.to_lowercase().contains("limit"))
+            .unwrap_or(false)
+    })
+}
+
 impl FamCalClient {
     pub fn new(base_url: &str, email: &str, password: &str) -> ApiResult<Self> {
         let http = reqwest::blocking::Client::builder()
@@ -1303,14 +1355,14 @@ impl FamCalClient {
         h
     }
 
-    fn request_json(
+    fn request_once(
         &self,
         method: reqwest::Method,
         url: &str,
         params: Option<&[(&str, &str)]>,
         body: Option<Value>,
         auth: bool,
-    ) -> ApiResult<Value> {
+    ) -> Result<Value, ReqFailure> {
         let mut req = self.http.request(method, url).headers(self.headers(auth));
         if let Some(params) = params {
             req = req.query(params);
@@ -1319,10 +1371,22 @@ impl FamCalClient {
             let text = serde_json::to_string(&b).unwrap_or_else(|_| "{}".to_string());
             req = req.body(text).header("Content-Type", "application/json");
         }
-        let mut resp = req
-            .send()
-            .map_err(|e| format!("network error calling FamCal API: {e}"))?;
+        let mut resp = req.send().map_err(|e| {
+            let kind = if e.is_connect() {
+                RetryKind::Always
+            } else if e.is_timeout() {
+                RetryKind::GetOnly
+            } else {
+                RetryKind::Never
+            };
+            ReqFailure {
+                message: format!("network error calling FamCal API: {e}"),
+                kind,
+                retry_after: None,
+            }
+        })?;
         let status = resp.status();
+        let retry_after = parse_retry_after(resp.headers());
         if !status.is_success() {
             let mut buf = Vec::new();
             let _ = resp.by_ref().take(MAX_BYTES + 1).read_to_end(&mut buf);
@@ -1337,23 +1401,42 @@ impl FamCalClient {
                 .map(|m| clean_msg(&m))
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| clean_msg(&text));
-            return Err(format!(
-                "HTTP {} from FamCal API{}",
-                status.as_u16(),
-                if msg.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {msg}")
-                }
-            ));
+            let kind = if status.as_u16() == 429 {
+                RetryKind::Always
+            } else if status.is_server_error() {
+                RetryKind::GetOnly
+            } else {
+                RetryKind::Never
+            };
+            return Err(ReqFailure {
+                message: format!(
+                    "HTTP {} from FamCal API{}",
+                    status.as_u16(),
+                    if msg.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {msg}")
+                    }
+                ),
+                kind,
+                retry_after,
+            });
         }
         let mut buf = Vec::new();
         resp.by_ref()
             .take(MAX_BYTES + 1)
             .read_to_end(&mut buf)
-            .map_err(|e| format!("network error calling FamCal API: {e}"))?;
+            .map_err(|e| ReqFailure {
+                message: format!("network error calling FamCal API: {e}"),
+                kind: RetryKind::GetOnly,
+                retry_after: None,
+            })?;
         if buf.len() as u64 > MAX_BYTES {
-            return Err("FamCal API response exceeds size limit".to_string());
+            return Err(ReqFailure {
+                message: "FamCal API response exceeds size limit".to_string(),
+                kind: RetryKind::Never,
+                retry_after: None,
+            });
         }
         if buf.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(json!({}));
@@ -1361,8 +1444,54 @@ impl FamCalClient {
         if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
             buf.drain(..3);
         }
-        serde_json::from_slice(&buf)
-            .map_err(|_| "FamCal API returned a non-JSON response".to_string())
+        serde_json::from_slice(&buf).map_err(|_| ReqFailure {
+            message: "FamCal API returned a non-JSON response".to_string(),
+            kind: RetryKind::Never,
+            retry_after: None,
+        })
+    }
+
+    /// JSON request with bounded retries: GETs retry transient
+    /// failures and limit-signalled responses; writes retry only
+    /// connect errors and HTTP 429 (explicit non-execution), never
+    /// other failures that might have been processed server-side.
+    fn request_json(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        params: Option<&[(&str, &str)]>,
+        body: Option<Value>,
+        auth: bool,
+    ) -> ApiResult<Value> {
+        let is_get = method == reqwest::Method::GET;
+        let max_attempts: u32 = if is_get { 4 } else { 3 };
+        let mut attempt: u32 = 0;
+        loop {
+            attempt += 1;
+            match self.request_once(method.clone(), url, params, body.clone(), auth) {
+                Ok(v) => {
+                    if is_get && attempt < max_attempts && is_limit_sign(&v) {
+                        std::thread::sleep(retry_delay(attempt, None));
+                        continue;
+                    }
+                    return Ok(v);
+                }
+                Err(f) => {
+                    let retryable = attempt < max_attempts
+                        && (f.kind == RetryKind::Always
+                            || (f.kind == RetryKind::GetOnly && is_get));
+                    if retryable {
+                        std::thread::sleep(retry_delay(attempt, f.retry_after));
+                        continue;
+                    }
+                    return Err(if attempt > 1 {
+                        format!("{} (after {attempt} attempts)", f.message)
+                    } else {
+                        f.message
+                    });
+                }
+            }
+        }
     }
 
     pub fn login(&mut self) -> ApiResult<String> {
@@ -1589,24 +1718,59 @@ impl FamCalClient {
                 key_or_url.trim_start_matches('/')
             )
         };
-        let mut resp = self
-            .http
-            .get(&url)
-            .send()
-            .map_err(|e| format!("network error downloading image: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("HTTP {} downloading image", resp.status().as_u16()));
-        }
-        let mut buf = Vec::new();
         use std::io::Read as _;
-        resp.by_ref()
-            .take(20 * 1024 * 1024 + 1)
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("network error downloading image: {e}"))?;
-        if buf.len() > 20 * 1024 * 1024 {
-            return Err("image exceeds the 20 MiB limit".to_string());
+        let mut attempt: u32 = 0;
+        loop {
+            attempt += 1;
+            let mut resp = match self.http.get(&url).send() {
+                Ok(r) => r,
+                Err(e) => {
+                    let retryable = attempt < 3 && (e.is_connect() || e.is_timeout());
+                    if retryable {
+                        std::thread::sleep(retry_delay(attempt, None));
+                        continue;
+                    }
+                    return Err(format!(
+                        "network error downloading image{}: {e}",
+                        if attempt > 1 {
+                            format!(" (after {attempt} attempts)")
+                        } else {
+                            String::new()
+                        }
+                    ));
+                }
+            };
+            let status = resp.status();
+            if !status.is_success() {
+                let retryable = attempt < 3 && (status.as_u16() == 429 || status.is_server_error());
+                if retryable {
+                    let ra = parse_retry_after(resp.headers());
+                    std::thread::sleep(retry_delay(attempt, ra));
+                    continue;
+                }
+                return Err(format!("HTTP {} downloading image", status.as_u16()));
+            }
+            let mut buf = Vec::new();
+            match resp
+                .by_ref()
+                .take(20 * 1024 * 1024 + 1)
+                .read_to_end(&mut buf)
+            {
+                Ok(_) => {
+                    if buf.len() > 20 * 1024 * 1024 {
+                        return Err("image exceeds the 20 MiB limit".to_string());
+                    }
+                    return Ok(buf);
+                }
+                Err(e) => {
+                    if attempt < 3 {
+                        std::thread::sleep(retry_delay(attempt, None));
+                        continue;
+                    }
+                    return Err(format!("network error downloading image: {e}"));
+                }
+            }
         }
-        Ok(buf)
     }
 
     fn locate_in_payload(
@@ -2136,6 +2300,38 @@ mod tests {
         assert_eq!(events["2026-12-20"][0].title, "Bday");
         assert_eq!(etotal, 1);
         assert_eq!(entries["2026-12-20"][0].kind, "memo");
+    }
+
+    #[test]
+    fn retry_delay_backoff_and_retry_after_cap() {
+        let d1 = retry_delay(1, None);
+        assert!(d1 >= StdDuration::from_millis(500) && d1 < StdDuration::from_millis(750));
+        let d2 = retry_delay(2, None);
+        assert!(d2 >= StdDuration::from_millis(1000) && d2 < StdDuration::from_millis(1250));
+        assert_eq!(
+            retry_delay(1, Some(StdDuration::from_secs(5))),
+            StdDuration::from_secs(5)
+        );
+        assert_eq!(
+            retry_delay(1, Some(StdDuration::from_secs(600))),
+            StdDuration::from_secs(60),
+            "Retry-After is capped at 60s"
+        );
+    }
+
+    #[test]
+    fn limit_sign_detection() {
+        assert!(is_limit_sign(
+            &json!({"data": {"sign": "0", "msg": "eventID is exceed the limit"}})
+        ));
+        assert!(is_limit_sign(
+            &json!({"code": 200, "data": {"sign": 0, "message": "Rate Limit exceeded"}})
+        ));
+        assert!(!is_limit_sign(&json!({"data": {"sign": "1", "msg": "ok"}})));
+        assert!(!is_limit_sign(
+            &json!({"data": {"sign": "0", "msg": "editType is error"}})
+        ));
+        assert!(!is_limit_sign(&json!({"code": 200, "message": "ok"})));
     }
 
     #[test]
