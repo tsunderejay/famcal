@@ -141,13 +141,25 @@ pub fn save_state(path: &Path, state: &NotifyState) -> Result<(), String> {
     crate::sync::write_atomic(&text, path)
 }
 
+/// A body whose first character is `-` (e.g. a dash-leading event
+/// title) could be misparsed as a flag by the notify tool; a single
+/// leading space (invisible in practice) prevents that.
+fn guard_dash_arg(s: &str) -> String {
+    if s.starts_with('-') {
+        format!(" {s}")
+    } else {
+        s.to_string()
+    }
+}
+
 fn send_notification(headline: &str, body: &str) -> Result<bool, String> {
+    let safe_body = guard_dash_arg(body);
     let mut child = Command::new("omarchy-notification-send")
         .args([
             "--app-name",
             "FamCal",
             headline,
-            body,
+            safe_body.as_str(),
             "--exec",
             "xdg-open",
             PORTAL_URL,
@@ -300,6 +312,14 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].title, "After midnight");
         assert_eq!(due[0].minutes_until, 25);
+    }
+
+    #[test]
+    fn dash_guard_prefixes_only_leading_dash() {
+        assert_eq!(guard_dash_arg("-starts with dash"), " -starts with dash");
+        assert_eq!(guard_dash_arg("normal title"), "normal title");
+        assert_eq!(guard_dash_arg("-"), " -");
+        assert_eq!(guard_dash_arg(""), "");
     }
 
     #[test]
