@@ -102,7 +102,8 @@ web app itself (`portal.famcal.app`, Next.js bundles):
   weekly `COUNT=2` + note + reminder (server echo verified:
   `dataContent`, `evAlarmsString=0:0:-30`, exact RRULE string), series
   delete removed both occurrences. Owner-requested real events
-  (“I love you”, 11:00) were created/deleted the same way.
+  (a titled 11:00 event, at the owner's request) were created/deleted
+  the same way.
 - Live notify: dry-run identified a due test event, real run sent one
   desktop notification, re-run deduped to 0, state file restored.
 - Migration: timers repointed to `%h/.cargo/bin/famcal`, `daemon-reload`,

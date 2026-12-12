@@ -731,7 +731,7 @@ mod tests {
           {"title":"Ongoing thing","start":"09:00","end":"13:00","allDay":false,"location":"Office"},
           {"title":"All day today","start":null,"end":null,"allDay":true,"location":""},
           {"title":"Later today","start":"18:00","end":"19:00","allDay":false,"location":"Home"}],
-        "2026-12-13": [{"title":"Example tea","start":"12:30","end":"13:30","allDay":false,"location":"Somewhere"}],
+        "2026-12-13": [{"title":"Team lunch","start":"12:30","end":"13:30","allDay":false,"location":"Cafe"}],
         "not-a-date": [{"title":"Bad key","start":null,"end":null,"allDay":true,"location":""}]
       }}"#;
 
@@ -807,10 +807,7 @@ mod tests {
         // "Ongoing thing" started 09:00 (< now), so the list filter drops it
         // even though it has not ended — matching Model.js
         // famcalIsPastTimedToday. It still counts for `next`.
-        assert_eq!(
-            titles,
-            vec!["All day today", "Later today", "Example tea"]
-        );
+        assert_eq!(titles, vec!["All day today", "Later today", "Team lunch"]);
         // days=1 stops at today.
         let one = upcoming(&c.events_by_day, &now_at("2026-12-12T12:00"), 1);
         assert!(one.iter().all(|o| o.date == "2026-12-12"));
@@ -826,9 +823,9 @@ mod tests {
         let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
         let btw = between(&c.events_by_day, d("2026-12-12"), d("2026-12-12"));
         assert_eq!(btw.len(), 4);
-        let found = search(&c.events_by_day, "SOMEWHERE", None, None);
+        let found = search(&c.events_by_day, "CAFE", None, None);
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].title, "Example tea");
+        assert_eq!(found[0].title, "Team lunch");
         let found = search(
             &c.events_by_day,
             "tea",

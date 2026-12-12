@@ -6,7 +6,7 @@
 //! on every get command prints a stable machine-readable shape:
 //!
 //! ```json
-//! [{"date":"2026-12-13","title":"Example tea","start":"12:30",
+//! [{"date":"2026-12-13","title":"Team lunch","start":"12:30",
 //!   "end":"13:30","allDay":false,"location":""}]
 //! ```
 //!

@@ -1829,27 +1829,22 @@ mod tests {
                 email: "jamie@x.test".into(),
             },
             Member {
-                name: "Bryony".into(),
-                email: "bryony@x.test".into(),
+                name: "Alex".into(),
+                email: "alex@x.test".into(),
             },
         ];
         let out = resolve_member_tokens(
             &[
-                "bryony".into(),
+                "alex".into(),
                 "jamie@x.test".into(),
-                "Jamie, bryony@x.test".into(),
+                "Jamie, alex@x.test".into(),
             ],
             &members,
         )
         .unwrap();
         assert_eq!(
             out,
-            vec![
-                "bryony@x.test",
-                "jamie@x.test",
-                "jamie@x.test",
-                "bryony@x.test"
-            ]
+            vec!["alex@x.test", "jamie@x.test", "jamie@x.test", "alex@x.test"]
         );
         assert!(resolve_member_tokens(&["Nobody".into()], &members).is_err());
     }

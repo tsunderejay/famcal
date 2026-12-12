@@ -26,7 +26,7 @@ reads via `WatchedFile`, in the exact format its `Model.js` expects:
   "count": 22,
   "eventsByDay": {
     "2026-12-13": [
-      {"title": "Example tea", "start": "12:30", "end": "13:30",
+      {"title": "Team lunch", "start": "12:30", "end": "13:30",
        "allDay": false, "location": ""}
     ]
   }
@@ -70,7 +70,7 @@ reads `eventsByDay` from `events.json`.
 Human output is one line per event:
 
 ```
-2026-12-13 12:30-13:30    Example tea
+2026-12-13 12:30-13:30    Team lunch
 2026-12-20 All day         Example market @ Somewhere
 ```
 
@@ -184,7 +184,7 @@ the cache refresh fails, that's a stderr warning with `synced: false`
 
 ```bash
 famcal add "Dentist" --start "2027-01-25 11:35" --end "2027-01-25 12:35" \
-  --note "bring card" --remind 30m --remind 1d --who Bryony
+  --note "bring card" --remind 30m --remind 1d --who Alex
 famcal add "Holidays" --start 2027-08-10 --all-day --repeat yearly
 famcal edit --id <DATAID> --new-title "Dentist (moved)" --start "2027-01-25 14:00"
 famcal edit --on 2027-01-25 --title Dentist --remind 1h
