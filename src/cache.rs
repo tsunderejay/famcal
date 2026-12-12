@@ -32,6 +32,12 @@ pub struct Event {
     #[serde(rename = "allDay")]
     pub all_day: bool,
     pub location: String,
+    /// Portal `dataContent` (notes/description) when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// Portal `evAlarmsString` verbatim when non-default (e.g. `0:0:-30`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminders: Option<String>,
 }
 
 /// One event occurrence flattened with its day — the CLI's output unit.
@@ -44,6 +50,10 @@ pub struct Occurrence {
     #[serde(rename = "allDay")]
     pub all_day: bool,
     pub location: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminders: Option<String>,
 }
 
 impl Occurrence {
@@ -55,6 +65,8 @@ impl Occurrence {
             end: ev.end.clone(),
             all_day: ev.all_day,
             location: ev.location.clone(),
+            content: ev.content.clone(),
+            reminders: ev.reminders.clone(),
         }
     }
 }
@@ -276,12 +288,24 @@ fn clean_event(v: &serde_json::Value) -> Option<Event> {
         }
     };
     let location_raw = obj.get("location").and_then(|t| t.as_str()).unwrap_or("");
+    let content = obj
+        .get("content")
+        .and_then(|t| t.as_str())
+        .map(|s| s.trim().chars().take(CONTENT_MAX).collect::<String>())
+        .filter(|s| !s.is_empty());
+    let reminders = obj
+        .get("reminders")
+        .and_then(|t| t.as_str())
+        .map(|s| s.trim().chars().take(64).collect::<String>())
+        .filter(|s| !s.is_empty() && s != "0:0:0");
     Some(Event {
         title,
         start: clean_time("start"),
         end: clean_time("end"),
         all_day: obj.get("allDay") == Some(&serde_json::Value::Bool(true)),
         location: location_raw.chars().take(LOCATION_MAX).collect(),
+        content,
+        reminders,
     })
 }
 
@@ -669,6 +693,10 @@ pub fn search(
             q.is_empty()
                 || o.title.to_lowercase().contains(&q)
                 || o.location.to_lowercase().contains(&q)
+                || o.content
+                    .as_deref()
+                    .map(|c| c.to_lowercase().contains(&q))
+                    .unwrap_or(false)
         })
         .collect()
 }

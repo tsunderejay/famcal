@@ -52,10 +52,15 @@ read only the caches — they never touch the network. `sync`, `add`,
 | `famcal trips` / `famcal recipes` (same options) | Trips / recipes (recipes ride in the events group upstream) |
 | `famcal status [--json]` | Cache paths, freshness, source, counts, date range |
 | `famcal sync [opts]` | Fetch via the portal API and rewrite both caches (`events.json` + `lists.json`; 0600, atomic, unchanged-aware, git auto-commit like the Python sync) |
-| `famcal add "<TITLE>" [opts] [--json]` | Create an event (`--start/--end`, `--all-day`, `--repeat`, `--remind`, `--note`, `--who/--notify`, `--private`), then refresh caches |
-| `famcal edit (--id ID \| --on DATE --title TEXT) [opts]` | Edit an event's title/times/note/recurrence/reminders/members/visibility (unset fields preserved) |
+| `famcal add "<TITLE>" [opts] [--json]` | Create an event (`--start/--end`, `--all-day`, `--repeat`, `--remind`, `--note`, `--who/--notify`, `--private`, `--photo`), then refresh caches |
+| `famcal edit (--id ID \| --on DATE --title TEXT) [opts]` | Edit an event's title/times/note/recurrence/reminders/members/visibility/photos (unset fields preserved) |
 | `famcal remove (--id ID \| --on DATE --title TEXT) [--yes]` | Delete an event (whole series if recurring); prompts unless `--yes` |
 | `famcal notify [--lead MINUTES] [--dry-run] [--json]` | Desktop notification 30 min before each timed event (deduped via `notify-state.json`) |
+| `famcal members [--json]` | Live family member list (names/emails from the portal) |
+| `famcal export [--from D] [--to D] [--out FILE]` | iCalendar (.ics) feed of cached events to stdout/file |
+| `famcal serve [--host IP] [--port N]` | Read-only HTTP JSON API over the caches (+ `/feed.ics`); loopback by default |
+| `famcal doctor [--online] [--json]` | Health checklist: caches, freshness, permissions, credential sources, live login |
+| `famcal completions <SHELL>` / `famcal man [--out DIR]` | Shell completions / man pages |
 
 Global options `--cache <PATH>` (or `$FAMCAL_CACHE`) and
 `--lists-cache <PATH>` (or `$FAMCAL_LISTS_CACHE`) select non-default cache
@@ -100,11 +105,13 @@ systemd timers were switched and the Python deleted. The owner
 spot-checked each stage live (including creating/deleting real events
 at their request) before authorizing the next.
 
-Status: v0.2.0 — event gets, read commands for every other calendar group
-(shopping/task/memo/trip/recipes), the API sync, and event writes
-(`add`/`edit`/`remove`, verified by a live create→edit→delete round-trip).
-Verified against the Python sync (identical `eventsByDay` on live data).
-Not yet ported: the ICS fallback source and shopping/task/memo writes.
+Status: v0.3.0 — event gets (incl. notes/reminders), read commands for every
+other calendar group (shopping/task/memo/trip/recipes), the API sync,
+event writes with photo attach (`add`/`edit`/`remove`, verified by live
+create→edit→delete round-trips), `notify`, `members`, `.ics` export,
+HTTP `serve`, `doctor`, and completions/man pages. Verified against the
+Python sync (identical `eventsByDay` on live data). ICS sync was removed
+(API-only); shopping/task/memo writes remain unported.
 The Omarchy plugin's systemd timers now run this binary (`famcal sync` /
 `famcal notify`); its Python scripts are removed. See
 [docs/usage.md](docs/usage.md#status-and-roadmap).

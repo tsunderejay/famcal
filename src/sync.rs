@@ -306,6 +306,8 @@ mod tests {
                 end: None,
                 all_day: true,
                 location: String::new(),
+                content: None,
+                reminders: None,
             }],
         );
         m

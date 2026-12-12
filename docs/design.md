@@ -132,10 +132,11 @@ render was saved only to ephemeral `/tmp/opencode/famcal-full.*`.
   low-volume, and mimics the official web client — but publishing was
   deliberately *not* done; the repo is local-only pending the owner's
   decision (see README status).
-- **Not ported:** ICS sync source (the Python fallback was removed with
-  the Python; `--source ics` errors), shopping/task/memo writes
-  (endpoints not present in the web bundle — mobile-app territory),
-  photo upload (`uploadFile` exists upstream; CLI doesn't expose it).
+- **Not ported:** shopping/task/memo writes (endpoints not present in
+  the web bundle — mobile-app territory). ICS sync was *removed*
+  rather than ported (no `--source` flag; API-only), while `.ics`
+  export was added for subscription feeds. Photo upload is exposed
+  (`--photo` via `uploadFile`, verified live).
 - **Fidelity limits:** occurrence-scoped edits/deletes don't exist
   upstream; portal events have no location field (the cache `location`
   only ever came from ICS); color/member mappings to other calendar

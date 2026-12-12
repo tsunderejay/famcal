@@ -16,12 +16,14 @@
 
 mod api;
 mod cache;
+mod ics;
 mod notify;
+mod serve;
 mod sync;
 
 use cache::*;
-use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone};
-use clap::{Parser, Subcommand, ValueEnum};
+use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
+use clap::{Parser, Subcommand};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -129,8 +131,65 @@ enum Command {
     Remove(RemoveArgs),
     /// Send a desktop notification 30 minutes before each upcoming timed event.
     Notify(NotifyArgs),
+    /// List family members (live from the portal API).
+    Members {
+        #[arg(long, help = "Print JSON instead of human-readable lines")]
+        json: bool,
+    },
+    /// Export cached events as an iCalendar (.ics) feed.
+    Export(ExportArgs),
+    /// Serve the caches as a read-only HTTP JSON API (plus /feed.ics).
+    Serve(ServeArgs),
+    /// Check cache, credentials, keyring, and (optionally) API health.
+    Doctor(DoctorArgs),
+    /// Print shell completion script to stdout.
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+    /// Print man page(s) (stdout, or files under --out).
+    Man(ManArgs),
     /// Refresh the caches from the FamCal portal API (read-only).
     Sync(SyncArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct ExportArgs {
+    /// Write the feed to FILE instead of stdout.
+    #[arg(long, value_name = "FILE")]
+    out: Option<PathBuf>,
+    /// Only export events on/after this date (YYYY-MM-DD, today, tomorrow).
+    #[arg(long, value_name = "DATE")]
+    from: Option<String>,
+    /// Only export events on/before this date (YYYY-MM-DD, today, tomorrow).
+    #[arg(long = "to", value_name = "DATE")]
+    to: Option<String>,
+}
+
+#[derive(clap::Args, Debug)]
+struct ServeArgs {
+    /// Interface to bind (default loopback only).
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    /// Port to bind (0 = ephemeral; the chosen port is printed).
+    #[arg(long, default_value_t = 8787)]
+    port: u16,
+}
+
+#[derive(clap::Args, Debug)]
+struct DoctorArgs {
+    /// Also try a live FamCal login/API check.
+    #[arg(long)]
+    online: bool,
+    #[arg(long, help = "Print JSON instead of human-readable lines")]
+    json: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct ManArgs {
+    /// Write man pages into this directory (default: famcal man page to stdout).
+    #[arg(long, value_name = "DIR")]
+    out: Option<PathBuf>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -212,6 +271,9 @@ struct AddArgs {
     /// Event color (default joint color) as shown by the portal.
     #[arg(long, value_name = "COLOR")]
     color: Option<String>,
+    /// Photo file to upload and attach (repeatable).
+    #[arg(long = "photo", value_name = "FILE")]
+    photo: Vec<PathBuf>,
     /// Do not refresh the local caches after creating.
     #[arg(long)]
     no_sync: bool,
@@ -271,6 +333,9 @@ struct EditArgs {
     /// New event color.
     #[arg(long, value_name = "COLOR")]
     color: Option<String>,
+    /// Photo file to upload and attach (repeatable; adds to existing photos).
+    #[arg(long = "photo", value_name = "FILE")]
+    photo: Vec<PathBuf>,
     /// Do not refresh the local caches after editing.
     #[arg(long)]
     no_sync: bool,
@@ -292,20 +357,8 @@ struct RemoveArgs {
     json: bool,
 }
 
-#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum Source {
-    /// API if credentials are configured (ICS fallback not ported yet).
-    #[default]
-    Auto,
-    Api,
-    Ics,
-}
-
 #[derive(clap::Args, Debug)]
 struct SyncArgs {
-    /// Data source.
-    #[arg(long, value_enum, default_value_t = Source::Auto)]
-    source: Source,
     /// Days into the past to fetch.
     #[arg(long, default_value_t = 31, value_name = "DAYS")]
     days_back: u32,
@@ -388,7 +441,55 @@ fn format_occurrence(o: &Occurrence) -> String {
     } else {
         format!(" @ {}", o.location)
     };
-    format!("{} {:<14} {}{}", o.date, when, o.title, loc)
+    let mut line = format!("{} {:<14} {}{}", o.date, when, o.title, loc);
+    if let Some(content) = &o.content {
+        for l in content.lines() {
+            line += &format!("\n  {l}");
+        }
+    }
+    if let Some(reminders) = &o.reminders {
+        line += &format!("\n  remind: {}", decode_reminders(reminders));
+    }
+    line
+}
+
+/// Humanize the portal's negative `d:h:m` alarm offsets
+/// (`-1:-9:0` = 1d9h before; `0:0:-30` = 30m before). Unparseable
+/// tokens pass through verbatim.
+fn decode_reminders(raw: &str) -> String {
+    let mut phrases = Vec::new();
+    for tok in raw.split_whitespace() {
+        let parts: Vec<i64> = tok
+            .split(':')
+            .map(|p| p.trim().trim_start_matches('-').parse::<i64>())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_default();
+        if parts.is_empty() || parts.len() > 3 {
+            phrases.push(tok.to_string());
+            continue;
+        }
+        let (d, h, m) = match parts.len() {
+            1 => (0, 0, parts[0]),
+            2 => (0, parts[0], parts[1]),
+            _ => (parts[0], parts[1], parts[2]),
+        };
+        let mut bits = Vec::new();
+        if d != 0 {
+            bits.push(format!("{d}d"));
+        }
+        if h != 0 {
+            bits.push(format!("{h}h"));
+        }
+        if m != 0 {
+            bits.push(format!("{m}m"));
+        }
+        if bits.is_empty() {
+            phrases.push("0m before".to_string());
+        } else {
+            phrases.push(format!("{} before", bits.join(" ")));
+        }
+    }
+    phrases.join(", ")
 }
 
 fn print_occurrences(occs: &[Occurrence], json: bool, empty_msg: &str) -> Result<(), String> {
@@ -616,6 +717,22 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Edit(args) => run_edit(&cli, args, today),
         Command::Remove(args) => run_remove(&cli, args, today),
         Command::Notify(args) => run_notify_cmd(&cli, args),
+        Command::Members { json } => run_members(*json),
+        Command::Export(args) => run_export(&cli, args, today),
+        Command::Serve(args) => serve::run(
+            &args.host,
+            args.port,
+            &cache_path(&cli),
+            &entries_path(&cli),
+        ),
+        Command::Doctor(args) => run_doctor(&cli, args),
+        Command::Completions { shell } => {
+            use clap::CommandFactory;
+            let mut cmd = Cli::command();
+            clap_complete::generate(*shell, &mut cmd, "famcal", &mut std::io::stdout());
+            Ok(())
+        }
+        Command::Man(args) => run_man(args),
         Command::Sync(args) => run_sync(&cli, args),
     }
 }
@@ -999,6 +1116,10 @@ fn run_add(cli: &Cli, args: &AddArgs, today: NaiveDate) -> Result<(), String> {
     let mut client = write_client()?;
     let who = resolve_tokens(&mut client, &args.who)?;
     let notify = resolve_tokens(&mut client, &args.notify)?;
+    let mut photo_keys: Vec<String> = Vec::new();
+    for p in &args.photo {
+        photo_keys.push(client.upload_photo(p)?);
+    }
     let w = api::EventWrite {
         title: args.title.trim().to_string(),
         content: args.note.clone().unwrap_or_default(),
@@ -1009,7 +1130,7 @@ fn run_add(cli: &Cli, args: &AddArgs, today: NaiveDate) -> Result<(), String> {
         notify_members: notify.join(" "),
         who_members: who.join(" "),
         private: args.private,
-        file_keys: String::new(),
+        file_keys: photo_keys.join(" "),
         color: api::resolve_color(args.color.as_deref()),
         repeat,
     };
@@ -1123,6 +1244,14 @@ fn run_edit(cli: &Cli, args: &EditArgs, today: NaiveDate) -> Result<(), String> 
         Some(r) => r,
         None => merged_scalar(m, &["evRepeat"]).unwrap_or_default(),
     };
+    let mut file_keys = merged_scalar(m, &["dataSpareField4"]).unwrap_or_default();
+    for p in &args.photo {
+        let key = client.upload_photo(p)?;
+        if !file_keys.is_empty() {
+            file_keys.push(' ');
+        }
+        file_keys.push_str(&key);
+    }
     let w = api::EventWrite {
         title: title.clone(),
         content,
@@ -1133,7 +1262,7 @@ fn run_edit(cli: &Cli, args: &EditArgs, today: NaiveDate) -> Result<(), String> 
         notify_members: notify,
         who_members: who,
         private,
-        file_keys: merged_scalar(m, &["dataSpareField4"]).unwrap_or_default(),
+        file_keys,
         color,
         repeat,
     };
@@ -1249,6 +1378,254 @@ fn run_notify_cmd(cli: &Cli, args: &NotifyArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn run_members(json: bool) -> Result<(), String> {
+    let mut client = write_client()?;
+    let members = client.list_members()?;
+    if json {
+        let text = serde_json::to_string_pretty(&members)
+            .map_err(|e| format!("failed to serialize output: {e}"))?;
+        println!("{text}");
+    } else if members.is_empty() {
+        println!("No members found");
+    } else {
+        for m in &members {
+            println!("{} <{}>", m.name, m.email);
+        }
+    }
+    Ok(())
+}
+
+fn run_export(cli: &Cli, args: &ExportArgs, today: NaiveDate) -> Result<(), String> {
+    let from = args
+        .from
+        .as_deref()
+        .map(|s| parse_date_arg(s, today))
+        .transpose()?;
+    let to = args
+        .to
+        .as_deref()
+        .map(|s| parse_date_arg(s, today))
+        .transpose()?;
+    if let (Some(f), Some(t)) = (from, to) {
+        if f > t {
+            return Err(format!(
+                "--from {} is after --to {}",
+                date_key(f),
+                date_key(t)
+            ));
+        }
+    }
+    let c = load(cli)?;
+    let lo = from.map(date_key);
+    let hi = to.map(date_key);
+    let occs: Vec<Occurrence> = flatten(&c.events_by_day)
+        .into_iter()
+        .filter(|o| lo.as_ref().map(|l| &o.date >= l).unwrap_or(true))
+        .filter(|o| hi.as_ref().map(|h| &o.date <= h).unwrap_or(true))
+        .collect();
+    let body = ics::render_ics(&occs, &Utc::now());
+    match &args.out {
+        Some(path) => {
+            std::fs::write(path, &body)
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        }
+        None => {
+            print!("{body}");
+            std::io::stdout().flush().ok();
+        }
+    }
+    Ok(())
+}
+
+fn run_man(args: &ManArgs) -> Result<(), String> {
+    use clap::CommandFactory;
+    let cmd = Cli::command();
+    let render = |c: clap::Command| -> Result<Vec<u8>, String> {
+        let mut buf = Vec::new();
+        clap_mangen::Man::new(c)
+            .render(&mut buf)
+            .map_err(|e| format!("failed to render man page: {e}"))?;
+        Ok(buf)
+    };
+    match &args.out {
+        None => {
+            let buf = render(cmd)?;
+            std::io::stdout()
+                .write_all(&buf)
+                .map_err(|e| format!("cannot write man page: {e}"))?;
+        }
+        Some(dir) => {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+            let write_page = |name: &str, bytes: &[u8]| -> Result<(), String> {
+                let path = dir.join(format!("famcal{name}.1"));
+                std::fs::write(&path, bytes)
+                    .map_err(|e| format!("cannot write {}: {e}", path.display()))
+            };
+            write_page("", &render(cmd.clone())?)?;
+            for sub in cmd.get_subcommands() {
+                let name = sub.get_name();
+                if name == "help" {
+                    continue;
+                }
+                write_page(&format!("-{name}"), &render(sub.clone())?)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_doctor(cli: &Cli, args: &DoctorArgs) -> Result<(), String> {
+    let mut checks: Vec<serde_json::Value> = Vec::new();
+    let mut any_fail = false;
+    let mut push = |name: &str, status: &str, message: String| {
+        if status == "FAIL" {
+            any_fail = true;
+        }
+        checks.push(serde_json::json!({"name": name, "status": status, "message": message}));
+    };
+
+    let cache = cache_path(cli);
+    match load_cache(&cache) {
+        Ok(c) => {
+            push(
+                "events cache",
+                "PASS",
+                format!(
+                    "{} occurrence(s), {}..{}",
+                    c.total(),
+                    c.first_date().unwrap_or("-"),
+                    c.last_date().unwrap_or("-")
+                ),
+            );
+            match &c.generated_at {
+                Some(ts) => {
+                    let age_h = chrono::DateTime::parse_from_rfc3339(ts)
+                        .map(|t| (Local::now().timestamp() - t.timestamp()) / 3600)
+                        .unwrap_or(-1);
+                    if age_h < 0 {
+                        push(
+                            "cache freshness",
+                            "WARN",
+                            format!("unparseable generatedAt {ts:?}"),
+                        );
+                    } else if age_h > 48 {
+                        push(
+                            "cache freshness",
+                            "WARN",
+                            format!("cache is {age_h}h old (daily sync expected)"),
+                        );
+                    } else {
+                        push("cache freshness", "PASS", format!("generated {age_h}h ago"));
+                    }
+                }
+                None => push("cache freshness", "WARN", "no generatedAt timestamp".into()),
+            }
+        }
+        Err(e) => push("events cache", "FAIL", e),
+    }
+    let lists = entries_path(cli);
+    match load_entries(&lists) {
+        Ok(l) => push("lists cache", "PASS", format!("{} entr(y/ies)", l.total())),
+        Err(_) => push(
+            "lists cache",
+            "WARN",
+            format!(
+                "no entries cache at {} (run `famcal sync`)",
+                lists.display()
+            ),
+        ),
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = cache.parent() {
+            let mode = std::fs::metadata(parent)
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0);
+            if mode == 0o700 {
+                push("cache dir permissions", "PASS", "0700".into());
+            } else {
+                push(
+                    "cache dir permissions",
+                    "WARN",
+                    format!("{mode:o} (expected 0700)"),
+                );
+            }
+        }
+    }
+
+    let creds_path = default_credentials_path();
+    let env_set = std::env::var_os("FAMCAL_EMAIL").is_some_and(|v| !v.is_empty())
+        && std::env::var_os("FAMCAL_PASSWORD").is_some_and(|v| !v.is_empty());
+    let tool_found = api::secret_tool_found();
+    let keyring = tool_found && api::keyring_present();
+    let file_present = creds_path.exists();
+    let configured = api::load_credentials(&creds_path).is_some();
+    push(
+        "credentials configured",
+        if configured { "PASS" } else { "FAIL" },
+        if configured {
+            format!(
+                "sources: env={}, keyring={}, file fallback={}",
+                env_set, keyring, file_present
+            )
+        } else {
+            "none found — run `famcal sync --store-credentials`".into()
+        },
+    );
+    push(
+        "secret-tool",
+        if tool_found { "PASS" } else { "WARN" },
+        if tool_found {
+            "on PATH".into()
+        } else {
+            "not on PATH (keyring unavailable; file fallback only)".into()
+        },
+    );
+    push(
+        "keyring entry",
+        if keyring { "PASS" } else { "WARN" },
+        if keyring {
+            "present".into()
+        } else {
+            "absent (env/file fallback applies)".into()
+        },
+    );
+
+    if args.online {
+        match write_client() {
+            Ok(mut client) => match client.list_members() {
+                Ok(m) => push(
+                    "portal API (online)",
+                    "PASS",
+                    format!("login ok, {} member(s)", m.len()),
+                ),
+                Err(e) => push("portal API (online)", "FAIL", e),
+            },
+            Err(e) => push("portal API (online)", "FAIL", e),
+        }
+    }
+
+    if args.json {
+        println!("{}", serde_json::json!({"ok": !any_fail, "checks": checks}));
+    } else {
+        for c in &checks {
+            println!(
+                "{} {}: {}",
+                c["status"].as_str().unwrap_or("?"),
+                c["name"].as_str().unwrap_or("?"),
+                c["message"].as_str().unwrap_or("?")
+            );
+        }
+    }
+    if any_fail {
+        std::io::stdout().flush().ok();
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 fn run_sync(cli: &Cli, args: &SyncArgs) -> Result<(), String> {
     let credentials_path = args
         .credentials
@@ -1256,11 +1633,6 @@ fn run_sync(cli: &Cli, args: &SyncArgs) -> Result<(), String> {
         .unwrap_or_else(default_credentials_path);
     if args.store_credentials {
         return store_credentials(&credentials_path);
-    }
-    if args.source == Source::Ics {
-        return Err(
-            "ICS source not yet ported to the Rust CLI; --source api is supported".to_string(),
-        );
     }
     let out = args
         .out
@@ -1332,5 +1704,20 @@ fn main() {
             eprintln!("famcal: ERROR {e}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_reminders;
+
+    #[test]
+    fn decode_portal_reminder_offsets() {
+        assert_eq!(decode_reminders("0:0:-30"), "30m before");
+        assert_eq!(decode_reminders("-1:-9:0"), "1d 9h before");
+        assert_eq!(decode_reminders("0:-2:0"), "2h before");
+        assert_eq!(decode_reminders("0:0:-5 -1:0:0"), "5m before, 1d before");
+        assert_eq!(decode_reminders("0:0:0"), "0m before");
+        assert_eq!(decode_reminders("garbage"), "garbage");
     }
 }

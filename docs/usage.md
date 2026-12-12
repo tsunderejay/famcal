@@ -133,7 +133,7 @@ famcal upcoming --days 14 --json | jq -r '.[] | "\(.date) \(.title)"'
 ## Sync
 
 ```bash
-famcal sync [--source api|auto] [--days-back 31] [--days-forward 183]
+famcal sync [--days-back 31] [--days-forward 183]
             [--out PATH] [--credentials PATH] [--api-base-url URL]
             [--no-autocommit] [--json]
 famcal sync --store-credentials
@@ -172,6 +172,36 @@ deduped in `notify-state.json` next to the events cache (same
 after 7 days). Dry-run reports without sending or writing state. Failed
 sends exit 1 and are not marked notified. The plugin's notify timer runs
 this daily-check equivalent every 15 minutes.
+
+## More commands
+
+- `famcal members [--json]` — live family member list from
+  `GET /api/users/getAllUser` (`Name <email>` per line).
+- `famcal export [--from D] [--to D] [--out FILE]` — iCalendar feed of
+  cached events to stdout (or FILE): occurrence-level VEVENTs (series
+  expanded, deterministic UIDs). Serve the file anywhere, or use
+  `serve`'s `/feed.ics`, for “subscribe by URL” in Google/Apple/
+  Thunderbird calendars.
+- `famcal serve [--host IP] [--port N]` — read-only HTTP JSON API over
+  the caches: `/today`, `/next`, `/upcoming?days=`, `/on?date=`,
+  `/search?q=`, `/shopping`, `/tasks`, `/notes`, `/trips`, `/recipes`,
+  `/status`, `/feed.ics`, `/health`. Binds `127.0.0.1` by default
+  (port 0 = ephemeral, chosen port printed); caches re-read per request.
+- `famcal doctor [--online] [--json]` — checklist: both caches parse +
+  freshness, cache-dir permissions, credential sources present
+  (env/keyring/file, values never shown), `secret-tool` availability,
+  and with `--online` a live portal login check. Exits 1 on any FAIL.
+- `famcal completions <bash|zsh|fish|powershell|elvish>` — shell
+  completion script to stdout. `famcal man [--out DIR]` — man page(s)
+  to stdout, or `famcal.1` + per-subcommand pages under DIR.
+- Photo attach: `add`/`edit` accept `--photo FILE` (repeatable),
+  uploaded via the portal's `uploadFile` endpoint and stored in the
+  event's `dataSpareField4` (edit appends to existing photos).
+
+Event JSON/human output now also carries portal `dataContent` as
+`content` (indented note lines in human output) and `evAlarmsString`
+as `reminders` (decoded to e.g. `30m before` in human output; omitted
+when unset/`0:0:0`). `search` matches content too.
 
 ## Writing events
 
@@ -223,16 +253,15 @@ delete (gone), via both `--id` and `--on/--title` selectors; all-day
 weekly `COUNT=2` produced exactly two occurrences with note/reminder
 saved as sent, and series delete removed both.
 
-### Source: API only for now
+### API only (ICS removed)
 
-The old Python sync also had an ICS fallback (`--source ics`, RRULE
-expansion), removed with it. That is **not ported yet**:
-`famcal sync --source ics` exits 1 with an explanatory error. `auto`
-currently means API-or-not-configured.
+The old Python sync's ICS fallback was removed with it; there is no
+`--source` flag anymore — `sync` is portal-API only. (An `.ics` *export*
+exists for subscriptions; see “More commands” below.)
 
 ## Status and roadmap
 
-Done (v0.1.0–0.2.0): cache model + get commands (`today`, `next`, `upcoming`,
+Done (v0.1.0–0.3.0): cache model + get commands (`today`, `next`, `upcoming`,
 `on`, `between`, `search`, `status`), read commands for every other
 calendar group (`shopping`, `tasks`, `notes`, `trips`, `recipes` from
 `lists.json`), portal-API sync port (credentials, month chunks,
@@ -246,8 +275,12 @@ round-trips (also via the `--on/--title` selector and for all-day +
 recurring events). Shopping/task/memo writes remain unexposed (endpoints
 not present in the web bundle).
 
-Not yet: ICS source port and shopping/task/memo writes (endpoints not in
-the web bundle). The plugin migration is done: its systemd units
+v0.3.0 added event `content`/`reminders` in reads, `members`, photo
+attach (`--photo`), `export` (.ics feed), `serve` (HTTP JSON + /feed.ics),
+`doctor`, and shell completions/man pages; ICS sync was removed (API-only).
+
+Not yet: shopping/task/memo writes (endpoints not in the web bundle).
+The plugin migration is done: its systemd units
 (`famcal-sync.*` / `famcal-notify.*`) now run this binary, and the
 plugin's Python sync/notify scripts (and their tests) are removed — the
 plugin only reads `events.json` exactly as before.

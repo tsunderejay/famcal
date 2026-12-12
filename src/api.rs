@@ -268,6 +268,25 @@ pub struct Credentials {
     pub password: String,
 }
 
+/// Is the `secret-tool` executable on PATH?
+pub fn secret_tool_found() -> bool {
+    match std::env::var_os("PATH") {
+        Some(paths) => std::env::split_paths(&paths).any(|d| d.join("secret-tool").is_file()),
+        None => false,
+    }
+}
+
+/// Does the desktop keyring hold our entry? (Value never surfaced.)
+pub fn keyring_present() -> bool {
+    Command::new("secret-tool")
+        .args(["lookup", "service", SECRET_SERVICE, "entry", SECRET_ENTRY])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 fn load_from_secret_tool() -> Option<Credentials> {
     let out = Command::new("secret-tool")
         .args(["lookup", "service", SECRET_SERVICE, "entry", SECRET_ENTRY])
@@ -431,12 +450,24 @@ pub fn normalize_occurrence(entry: &Value, detail: Option<&Value>) -> Option<Eve
         (None, None, true)
     };
 
+    let content = merged
+        .get("dataContent")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().chars().take(CONTENT_MAX).collect::<String>())
+        .filter(|s| !s.is_empty());
+    let reminders = merged
+        .get("evAlarmsString")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().chars().take(64).collect::<String>())
+        .filter(|s| !s.is_empty() && s != "0:0:0");
     Some(Event {
         title,
         start: start_str,
         end: end_str,
         all_day,
         location: sanitize(first_value(&merged, &LOCATION_KEYS), LOCATION_MAX),
+        content,
+        reminders,
     })
 }
 
@@ -1025,6 +1056,23 @@ pub fn build_edit_payload(w: &EventWrite, data_id: &Value) -> Value {
     p
 }
 
+/// Portal write responses carry `sign`; anything but `"1"` is a
+/// failure with the server's (sanitized) message.
+fn check_sign(resp: &Value, path: &str) -> ApiResult<()> {
+    if let Some(sign) = find_key(resp, "sign") {
+        if scalar_string(sign).as_deref() != Some("1") {
+            let msg = ["msg", "message", "error"]
+                .iter()
+                .find_map(|k| find_key(resp, k).and_then(scalar_string))
+                .map(|m| clean_msg(&m))
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| "request failed".to_string());
+            return Err(format!("FamCal {path} failed: {msg}"));
+        }
+    }
+    Ok(())
+}
+
 /// Delete payload: `{dataID, deleteType: "allEvents"}` — the server
 /// rejects a bare `{dataID}` with "deleteType is error" (verified live).
 pub fn build_delete_payload(data_id: &Value) -> Value {
@@ -1090,7 +1138,7 @@ pub fn resolve_color(color: Option<&str>) -> String {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Member {
     pub name: String,
     pub email: String,
@@ -1310,17 +1358,7 @@ impl FamCalClient {
             Some(payload.clone()),
             true,
         )?;
-        if let Some(sign) = find_key(&resp, "sign") {
-            if scalar_string(sign).as_deref() != Some("1") {
-                let msg = ["msg", "message", "error"]
-                    .iter()
-                    .find_map(|k| find_key(&resp, k).and_then(scalar_string))
-                    .map(|m| clean_msg(&m))
-                    .filter(|m| !m.is_empty())
-                    .unwrap_or_else(|| "request failed".to_string());
-                return Err(format!("FamCal {path} failed: {msg}"));
-            }
-        }
+        check_sign(&resp, path)?;
         Ok(unwrap_payload(&resp).clone())
     }
 
@@ -1335,6 +1373,66 @@ impl FamCalClient {
     pub fn delete_event(&mut self, data_id: &Value) -> ApiResult<Value> {
         let payload = build_delete_payload(data_id);
         self.write_request("/api/sys/deleteEvent", &payload)
+    }
+
+    /// Upload a photo via multipart `fileUpload` (the web app's field
+    /// name), returning its server file key for `dataSpareField4`.
+    pub fn upload_photo(&mut self, path: &Path) -> ApiResult<String> {
+        self.ensured_login()?;
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("cannot read photo {}: {e}", path.display()))?;
+        if bytes.len() > 10 * 1024 * 1024 {
+            return Err(format!("photo {} exceeds the 10 MiB limit", path.display()));
+        }
+        let file_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "photo".to_string());
+        let mime = match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase()
+            .as_str()
+        {
+            "jpg" | "jpeg" => "image/jpeg",
+            "png" => "image/png",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            _ => "application/octet-stream",
+        };
+        let part = reqwest::blocking::multipart::Part::bytes(bytes)
+            .file_name(file_name)
+            .mime_str(mime)
+            .map_err(|e| format!("bad photo mime type: {e}"))?;
+        let form = reqwest::blocking::multipart::Form::new().part("fileUpload", part);
+        let mut resp = self
+            .http
+            .post(format!("{}/api/sys/uploadFile", self.base_url))
+            .headers(self.headers(true))
+            .multipart(form)
+            .send()
+            .map_err(|e| format!("network error calling FamCal API: {e}"))?;
+        let status = resp.status();
+        let mut buf = Vec::new();
+        use std::io::Read as _;
+        let _ = resp.by_ref().take(MAX_BYTES + 1).read_to_end(&mut buf);
+        if !status.is_success() {
+            return Err(format!(
+                "HTTP {} from FamCal API (uploadFile)",
+                status.as_u16()
+            ));
+        }
+        if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            buf.drain(..3);
+        }
+        let parsed: Value = serde_json::from_slice(&buf)
+            .map_err(|_| "FamCal API returned a non-JSON response".to_string())?;
+        check_sign(&parsed, "/api/sys/uploadFile")?;
+        find_key(&parsed, "fileKey")
+            .and_then(scalar_string)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "upload returned no fileKey".to_string())
     }
 
     pub fn list_members(&mut self) -> ApiResult<Vec<Member>> {
@@ -1555,7 +1653,8 @@ mod tests {
         let entry = json!({
             "dataID": 7, "dataTitle": "  Dentist   appointment ",
             "evStartTime": "2026-12-11 09:00:00", "evEndTime": "2026-12-11 10:00:00",
-            "evLocation": "High   Street"
+            "evLocation": "High   Street",
+            "dataContent": "  bring card  ", "evAlarmsString": "0:0:-30"
         });
         let detail = json!({"dataTitle": "From detail", "evLocation": "Detail place"});
         let ev = normalize_occurrence(&entry, Some(&detail)).unwrap();
@@ -1564,6 +1663,8 @@ mod tests {
         assert_eq!(ev.end.as_deref(), Some("10:00"));
         assert!(!ev.all_day);
         assert_eq!(ev.location, "High Street");
+        assert_eq!(ev.content.as_deref(), Some("bring card"));
+        assert_eq!(ev.reminders.as_deref(), Some("0:0:-30"));
 
         // Date-only start forces all-day even without the flag.
         let entry = json!({"title": "Birthday", "evStartTime": "2026-12-25"});

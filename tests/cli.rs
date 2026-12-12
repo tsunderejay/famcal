@@ -352,6 +352,95 @@ fn write_validation_paths_fail_before_network() {
 }
 
 #[test]
+fn export_completions_man_doctor() {
+    let cache = temp_cache("export", &fixture());
+    let run_c = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_famcal"))
+            .arg("--cache")
+            .arg(&cache)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run_c(&["export"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = stdout(&out);
+    assert!(
+        s.contains("BEGIN:VCALENDAR") && s.contains("BEGIN:VEVENT"),
+        "export: {s}"
+    );
+    assert!(s.contains("Today ongoing"), "export: {s}");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_famcal"))
+        .args(["completions", "bash"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("famcal"), "completions output empty");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_famcal"))
+        .args(["man"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("famcal"), "man output empty");
+
+    // Doctor: structure only (credential checks are machine-dependent).
+    let out = run_c(&["doctor", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let checks = v["checks"].as_array().expect("checks array");
+    assert!(checks
+        .iter()
+        .any(|c| c["name"] == "events cache" && c["status"] == "PASS"));
+}
+
+#[test]
+fn serve_smoke() {
+    use std::io::{Read, Write};
+    let cache = temp_cache("serve-events", &fixture());
+    let lists = temp_cache("serve-lists", &entries_fixture());
+    let port = 21000 + (std::process::id() % 10000);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_famcal"))
+        .arg("--cache")
+        .arg(&cache)
+        .arg("--lists-cache")
+        .arg(&lists)
+        .args(["serve", "--port", &port.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut body = String::new();
+    for _ in 0..50 {
+        match std::net::TcpStream::connect(("127.0.0.1", port as u16)) {
+            Ok(mut stream) => {
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .ok();
+                let _ = write!(
+                    stream,
+                    "GET /today HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                );
+                let mut buf = String::new();
+                if stream.read_to_string(&mut buf).is_ok() && buf.contains("Today all day") {
+                    body = buf;
+                    break;
+                }
+            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(body.contains("200"), "serve response: {body}");
+    assert!(body.contains("Today all day"), "serve /today body: {body}");
+}
+
+#[test]
 fn help_lists_commands() {
     let out = Command::new(env!("CARGO_BIN_EXE_famcal"))
         .arg("--help")
@@ -360,8 +449,27 @@ fn help_lists_commands() {
     assert!(out.status.success());
     let s = stdout(&out);
     for cmd in [
-        "today", "next", "upcoming", "search", "status", "shopping", "tasks", "notes", "trips",
-        "recipes", "add", "edit", "remove", "notify", "sync",
+        "today",
+        "next",
+        "upcoming",
+        "search",
+        "status",
+        "shopping",
+        "tasks",
+        "notes",
+        "trips",
+        "recipes",
+        "add",
+        "edit",
+        "remove",
+        "notify",
+        "members",
+        "export",
+        "serve",
+        "doctor",
+        "completions",
+        "man",
+        "sync",
     ] {
         assert!(s.contains(cmd), "help missing {cmd}: {s}");
     }

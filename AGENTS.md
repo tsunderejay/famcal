@@ -19,4 +19,5 @@ behavior, roadmap), [docs/design.md](docs/design.md) (design decisions,
 reverse-engineering findings, dead ends, verification evidence).
 
 Keep README/docs in sync when commands, defaults, or the cache format change.
-ICS source and shopping/task/memo writes are not ported yet — see docs/usage.md.
+Shopping/task/memo writes are not ported yet; ICS sync intentionally
+removed (API-only) — see docs/usage.md.
