@@ -1,0 +1,21 @@
+[package]
+name = "famcal"
+version = "0.2.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "FamCal CLI: sync events from the FamCal portal API into a local JSON cache and query them (today/next/upcoming/search) for scripts"
+
+[[bin]]
+name = "famcal"
+path = "src/main.rs"
+
+[dependencies]
+chrono = "0.4"
+clap = { version = "4", features = ["derive", "env", "wrap_help"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+rpassword = "7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
