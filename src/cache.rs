@@ -223,6 +223,11 @@ pub fn default_credentials_path() -> PathBuf {
     config_dir().join("famcal").join("credentials")
 }
 
+/// Default config file: `~/.config/famcal/config.toml`.
+pub fn default_config_path() -> PathBuf {
+    config_dir().join("famcal").join("config.toml")
+}
+
 /// Default non-event entries cache: `~/.local/share/famcal/lists.json`
 /// (sibling of the events cache; only `famcal sync` writes it).
 pub fn default_entries_path() -> PathBuf {

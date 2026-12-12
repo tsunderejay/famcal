@@ -161,6 +161,39 @@ mode 0600). `famcal sync --store-credentials` prompts (password not
 echoed) and stores into the keyring. The password is the family's
 shared FamCal password; never pass it on the command line.
 
+### Configuration (config.toml)
+
+Sync scope is controlled by `~/.config/famcal/config.toml`
+(`--config`/`$FAMCAL_CONFIG` to override). Missing file = built-in
+defaults; invalid content (including unknown keys) fails the command
+before any network call. Everything is enabled by default:
+
+```toml
+[groups]
+events = true        # timed/all-day events
+birthdays = true     # birthday/anniversary groups (as events)
+shopping = true
+tasks = true
+notes = true         # memos
+trips = true
+recipes = true
+images = true        # family photo + avatar into <cache>/images/
+
+[sync]
+days-back = 31
+days-forward = 183
+```
+
+CLI flags win over config (`--days-back`/`--days-forward` override
+`sync.days-*`). Disabled groups are not fetched into the caches at
+all: e.g. `shopping = false` keeps the shopping list out of
+`lists.json`, `images = false` skips the photo/avatar download
+(`<cache dir>/images/family-photo.jpg`, `avatar.jpg`, each written
+only when bytes change and included in the git auto-commit).
+`famcal config [--json]` prints the effective resolved config;
+`famcal images [--json]` pulls just the images now (no-op with a
+message when disabled). `famcal doctor` also validates the config.
+
 ### Notifications
 
 `famcal notify [--lead MINUTES] [--state PATH] [--dry-run] [--json]`

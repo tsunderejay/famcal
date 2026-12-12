@@ -831,6 +831,7 @@ pub fn collect_all<F>(
     today: NaiveDate,
     days_back: i64,
     days_forward: i64,
+    toggles: &crate::config::GroupToggles,
 ) -> CollectAllResult
 where
     F: FnMut(&str, &str) -> ApiResult<Value>,
@@ -874,18 +875,33 @@ where
                                     .and_then(scalar_string)
                                     .unwrap_or_default();
                                 let detail = detail_by_id.get(&eid);
+                                let is_birthday_kind = key == "birthday" || key == "anniver";
                                 if is_recipes_entry(entry, detail) {
-                                    handle_entry_occurrence(
-                                        date_key,
-                                        "recipes",
-                                        entry,
-                                        &detail_by_id,
-                                        window_start,
-                                        window_end,
-                                        &mut seen_entries,
-                                        &mut collected_entries,
-                                    );
-                                } else {
+                                    if toggles.recipes {
+                                        handle_entry_occurrence(
+                                            date_key,
+                                            "recipes",
+                                            entry,
+                                            &detail_by_id,
+                                            window_start,
+                                            window_end,
+                                            &mut seen_entries,
+                                            &mut collected_entries,
+                                        );
+                                    }
+                                } else if is_birthday_kind {
+                                    if toggles.birthdays {
+                                        handle_occurrence(
+                                            date_key,
+                                            entry,
+                                            &detail_by_id,
+                                            window_start,
+                                            window_end,
+                                            &mut seen,
+                                            &mut collected,
+                                        );
+                                    }
+                                } else if toggles.events {
                                     handle_occurrence(
                                         date_key,
                                         entry,
@@ -900,6 +916,9 @@ where
                         }
                     }
                     for key in ENTRY_GROUP_KEYS {
+                        if !toggles.enabled_for_entry_kind(key) {
+                            continue;
+                        }
                         if let Some(Value::Array(entries)) = groups.get(key) {
                             for entry in entries {
                                 handle_entry_occurrence(
@@ -941,17 +960,31 @@ where
                             } else {
                                 show_type
                             };
-                            handle_entry_occurrence(
-                                &dk,
-                                kind,
-                                entry,
-                                &detail_by_id,
-                                window_start,
-                                window_end,
-                                &mut seen_entries,
-                                &mut collected_entries,
-                            );
-                        } else {
+                            if toggles.enabled_for_entry_kind(kind) {
+                                handle_entry_occurrence(
+                                    &dk,
+                                    kind,
+                                    entry,
+                                    &detail_by_id,
+                                    window_start,
+                                    window_end,
+                                    &mut seen_entries,
+                                    &mut collected_entries,
+                                );
+                            }
+                        } else if show_type == "birthday" || show_type == "anniver" {
+                            if toggles.birthdays {
+                                handle_occurrence(
+                                    &dk,
+                                    entry,
+                                    &detail_by_id,
+                                    window_start,
+                                    window_end,
+                                    &mut seen,
+                                    &mut collected,
+                                );
+                            }
+                        } else if toggles.events {
                             handle_occurrence(
                                 &dk,
                                 entry,
@@ -1481,6 +1514,61 @@ impl FamCalClient {
         Ok(out)
     }
 
+    /// Candidate image paths (S3 keys) from `basicInfo`: the user's
+    /// possible avatar/group-photo slots (`userSpareField{1,2}_webUrl`).
+    /// Returned verbatim; classification happens at store time.
+    pub fn image_urls(&mut self) -> ApiResult<Vec<String>> {
+        self.ensured_login()?;
+        let resp = self.request_json(
+            reqwest::Method::GET,
+            &format!("{}/api/users/basicInfo", self.base_url),
+            None,
+            None,
+            true,
+        )?;
+        let data = unwrap_payload(&resp);
+        let mut out: Vec<String> = Vec::new();
+        for key in ["userSpareField1_webUrl", "userSpareField2_webUrl"] {
+            if let Some(s) = find_key(data, key).and_then(scalar_string) {
+                if !s.trim().is_empty() && !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Download an image by portal path (relative S3 key or absolute
+    /// URL). No auth header is sent to the storage host. Capped at 20 MiB.
+    pub fn fetch_image_bytes(&self, key_or_url: &str) -> ApiResult<Vec<u8>> {
+        let url = if key_or_url.starts_with("http") {
+            key_or_url.to_string()
+        } else {
+            format!(
+                "https://familycalendar.s3.us-east-1.amazonaws.com/{}",
+                key_or_url.trim_start_matches('/')
+            )
+        };
+        let mut resp = self
+            .http
+            .get(&url)
+            .send()
+            .map_err(|e| format!("network error downloading image: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {} downloading image", resp.status().as_u16()));
+        }
+        let mut buf = Vec::new();
+        use std::io::Read as _;
+        resp.by_ref()
+            .take(20 * 1024 * 1024 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("network error downloading image: {e}"))?;
+        if buf.len() > 20 * 1024 * 1024 {
+            return Err("image exceeds the 20 MiB limit".to_string());
+        }
+        Ok(buf)
+    }
+
     fn locate_in_payload(
         &self,
         payload: &Value,
@@ -1584,12 +1672,14 @@ impl FamCalClient {
         Ok(None)
     }
 
-    /// Fetch both events and non-event entries over the window.
+    /// Fetch both events and non-event entries over the window,
+    /// honouring the group toggles.
     pub fn fetch_all(
         &mut self,
         today: NaiveDate,
         days_back: i64,
         days_forward: i64,
+        groups: &crate::config::GroupToggles,
     ) -> CollectAllResult {
         // Clone the bits the closure needs; login happens on first use.
         let mut client = FamCalClient {
@@ -1604,6 +1694,7 @@ impl FamCalClient {
             today,
             days_back,
             days_forward,
+            groups,
         );
         self.token = client.token.clone();
         result
@@ -1730,6 +1821,7 @@ mod tests {
             d("2026-12-12"),
             31,
             183,
+            &crate::config::GroupToggles::default(),
         )
         .unwrap();
         assert_eq!(total, 2); // birthday + deduped lunch; task group not an event
@@ -1748,8 +1840,14 @@ mod tests {
                 ]
             }
         });
-        let (by_day, total, _, _) =
-            collect_all(|_, _| Ok(flat.clone()), d("2026-12-12"), 31, 183).unwrap();
+        let (by_day, total, _, _) = collect_all(
+            |_, _| Ok(flat.clone()),
+            d("2026-12-12"),
+            31,
+            183,
+            &crate::config::GroupToggles::default(),
+        )
+        .unwrap();
         assert_eq!(total, 1);
         assert_eq!(by_day["2026-12-20"][0].title, "Flat");
     }
@@ -1842,8 +1940,14 @@ mod tests {
                 ]
             }
         });
-        let (events, total, entries, etotal) =
-            collect_all(|_, _| Ok(payload.clone()), d("2026-12-12"), 31, 183).unwrap();
+        let (events, total, entries, etotal) = collect_all(
+            |_, _| Ok(payload.clone()),
+            d("2026-12-12"),
+            31,
+            183,
+            &crate::config::GroupToggles::default(),
+        )
+        .unwrap();
         assert_eq!(total, 1);
         assert_eq!(events["2026-12-20"][0].title, "Normal");
         assert_eq!(etotal, 3);
@@ -1948,6 +2052,50 @@ mod tests {
             vec!["alex@x.test", "jamie@x.test", "jamie@x.test", "alex@x.test"]
         );
         assert!(resolve_member_tokens(&["Nobody".into()], &members).is_err());
+    }
+
+    #[test]
+    fn collect_all_respects_group_toggles() {
+        let payload = json!({
+            "code": 200,
+            "data": {
+                "calendarsShow": {
+                    "2026-12-20": {
+                        "events": [
+                            {"dataID": 2, "dataTitle": "Normal", "evStartTime": "2026-12-20 09:00:00"}
+                        ],
+                        "birthday": [
+                            {"dataID": 1, "dataTitle": "Bday", "evStartTime": "2026-12-20"}
+                        ],
+                        "shopping": [
+                            {"dataID": 5, "showTitle": "Groceries",
+                             "childData": [{"dataID": 51, "showTitle": "Milk", "showTime": ""}]}
+                        ],
+                        "memo": [{"dataID": 3}]
+                    }
+                },
+                "dataDetail": [
+                    {"dataID": 3, "dataShowType": "memo", "dataContent": "A note"}
+                ]
+            }
+        });
+        let toggles = crate::config::GroupToggles {
+            events: false,
+            shopping: false,
+            ..Default::default()
+        };
+        let (events, total, entries, etotal) = collect_all(
+            |_, _| Ok(payload.clone()),
+            d("2026-12-12"),
+            31,
+            183,
+            &toggles,
+        )
+        .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(events["2026-12-20"][0].title, "Bday");
+        assert_eq!(etotal, 1);
+        assert_eq!(entries["2026-12-20"][0].kind, "memo");
     }
 
     #[test]

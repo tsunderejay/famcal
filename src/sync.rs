@@ -25,6 +25,9 @@ pub struct SyncOutcome {
     pub lists_count: usize,
     pub lists_days: usize,
     pub lists_out: PathBuf,
+    pub images_changed: bool,
+    pub images_count: usize,
+    pub images_dir: PathBuf,
     pub committed: bool,
 }
 
@@ -93,6 +96,10 @@ pub fn write_entries_cache(
 }
 
 pub fn write_atomic(text: &str, out_path: &Path) -> Result<(), String> {
+    write_atomic_bytes(text.as_bytes(), out_path)
+}
+
+pub fn write_atomic_bytes(bytes: &[u8], out_path: &Path) -> Result<(), String> {
     let parent = out_path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
@@ -109,7 +116,7 @@ pub fn write_atomic(text: &str, out_path: &Path) -> Result<(), String> {
     {
         let mut f = std::fs::File::create(&tmp)
             .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        f.write_all(text.as_bytes())
+        f.write_all(bytes)
             .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
     }
     #[cfg(unix)]
@@ -140,24 +147,37 @@ pub fn entries_cache_unchanged(out_path: &Path, by_day: &BTreeMap<String, Vec<En
     }
 }
 
-/// Commit the cache to the git repo in its directory, if one exists.
-/// Returns Ok(true) when a commit was made. Failures are the caller's
-/// to warn about — the sync itself already succeeded.
-/// Commit any of `paths` (same directory) that git reports changed.
+/// Find the enclosing git repo by walking up from `start`.
+fn repo_root(start: &Path) -> Option<PathBuf> {
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        if dir.join(".git").exists() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// Commit any of `paths` that git reports changed, in the repo
+/// enclosing them. Returns Ok(true) when a commit was made. Failures
+/// are the caller's to warn about — the sync itself already succeeded.
 pub fn autocommit_paths(paths: &[&Path], total: usize) -> Result<bool, String> {
     let Some(first) = paths.first() else {
         return Ok(false);
     };
-    let repo = first.parent().unwrap_or(Path::new("."));
-    if !repo.join(".git").exists() {
+    let Some(repo) = first.parent().and_then(repo_root) else {
         return Ok(false);
-    }
+    };
+    let repo = repo.as_path();
     let file_names: Vec<String> = paths
         .iter()
         .map(|p| {
-            p.file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "events.json".to_string())
+            // Repo-relative paths so subdir files (images/*.jpg) match too.
+            p.strip_prefix(repo)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .into_owned()
         })
         .collect();
     let run = |args: &[&str]| -> Result<std::process::Output, String> {
@@ -207,9 +227,97 @@ pub fn not_configured_message(credentials_path: &Path) -> String {
     )
 }
 
+/// Pixel dimensions + format of a JPEG/PNG blob, for classifying
+/// portal images (square = avatar, otherwise family/group photo).
+pub fn image_dims(blob: &[u8]) -> Option<(u32, u32, &'static str)> {
+    if blob.len() >= 24 && &blob[..4] == b"\x89PNG" {
+        let w = u32::from_be_bytes([blob[16], blob[17], blob[18], blob[19]]);
+        let h = u32::from_be_bytes([blob[20], blob[21], blob[22], blob[23]]);
+        return Some((w, h, "png"));
+    }
+    if blob.len() >= 4 && &blob[..2] == b"\xff\xd8" {
+        let mut i = 2usize;
+        while i + 9 < blob.len() {
+            if blob[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            let marker = blob[i + 1];
+            if matches!(marker, 0xC0..=0xC2) {
+                let h = u16::from_be_bytes([blob[i + 5], blob[i + 6]]) as u32;
+                let w = u16::from_be_bytes([blob[i + 7], blob[i + 8]]) as u32;
+                return Some((w, h, "jpg"));
+            }
+            if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD9).contains(&marker) {
+                i += 2;
+                continue;
+            }
+            if i + 3 >= blob.len() {
+                break;
+            }
+            let seglen = u16::from_be_bytes([blob[i + 2], blob[i + 3]]) as usize;
+            if seglen < 2 {
+                break;
+            }
+            i += 2 + seglen;
+        }
+    }
+    None
+}
+
+/// Store downloaded images under `dir` (classified by dimensions).
+/// Returns (changed paths, valid image count). Writes only on change.
+pub fn store_images(
+    dir: &Path,
+    items: &[(String, Vec<u8>)],
+) -> Result<(Vec<PathBuf>, usize), String> {
+    let mut changed_paths = Vec::new();
+    let mut count = 0usize;
+    for (_label, blob) in items {
+        let Some((w, h, kind)) = image_dims(blob) else {
+            continue;
+        };
+        count += 1;
+        let ext = if kind == "png" { "png" } else { "jpg" };
+        let name = if w == h { "avatar" } else { "family-photo" };
+        let path = dir.join(format!("{name}.{ext}"));
+        let existing = std::fs::read(&path).unwrap_or_default();
+        if existing != *blob {
+            write_atomic_bytes(blob, &path)?;
+            changed_paths.push(path);
+        }
+    }
+    Ok((changed_paths, count))
+}
+
+/// Download the account's candidate images and store them under `dir`.
+pub fn pull_images(client: &mut FamCalClient, dir: &Path) -> Result<(Vec<PathBuf>, usize), String> {
+    let urls = client.image_urls()?;
+    let mut items = Vec::new();
+    for url in &urls {
+        match client.fetch_image_bytes(url) {
+            Ok(blob) => items.push((url.clone(), blob)),
+            Err(e) => eprintln!("famcal: WARNING image download failed ({e}); skipping"),
+        }
+    }
+    store_images(dir, &items)
+}
+
+fn count_image_files(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.path().is_file())
+                .count()
+        })
+        .unwrap_or(0)
+}
+
 /// Fetch via the portal API and write the caches (events and
-/// non-event entries). `Err` leaves any previous caches untouched.
-/// Each file is rewritten only when its contents changed.
+/// non-event entries), plus images when enabled. `Err` leaves any
+/// previous caches untouched. Each file is rewritten only when its
+/// contents changed.
+#[allow(clippy::too_many_arguments)]
 pub fn run_api_sync(
     base_url: &str,
     credentials_path: &Path,
@@ -217,6 +325,7 @@ pub fn run_api_sync(
     days_forward: i64,
     out_path: &Path,
     entries_out_path: &Path,
+    groups: &crate::config::GroupToggles,
     autocommit: bool,
 ) -> Result<SyncOutcome, String> {
     let creds = api::load_credentials(credentials_path)
@@ -224,7 +333,7 @@ pub fn run_api_sync(
     let mut client = FamCalClient::new(base_url, &creds.email, &creds.password)?;
     let today = Local::now().date_naive();
     let (by_day, total, entries_by_day, entries_total) = client
-        .fetch_all(today, days_back, days_forward)
+        .fetch_all(today, days_back, days_forward, groups)
         .map_err(|e| format!("fetching FamCal API (previous caches kept): {e}"))?;
     let days = by_day.len();
     let lists_days = entries_by_day.len();
@@ -241,13 +350,32 @@ pub fn run_api_sync(
             "famcal-api",
         )?;
     }
-    let committed = if autocommit && (changed || lists_changed) {
+    let images_dir = entries_out_path
+        .parent()
+        .map(|p| p.join("images"))
+        .unwrap_or_else(|| PathBuf::from("images"));
+    let (image_paths, images_count) = if groups.images {
+        match pull_images(&mut client, &images_dir) {
+            Ok((paths, count)) => (paths, count),
+            Err(e) => {
+                eprintln!("famcal: WARNING image sync failed (caches themselves succeeded): {e}");
+                (Vec::new(), count_image_files(&images_dir))
+            }
+        }
+    } else {
+        (Vec::new(), 0)
+    };
+    let images_changed = !image_paths.is_empty();
+    let committed = if autocommit && (changed || lists_changed || images_changed) {
         let mut paths: Vec<&Path> = Vec::new();
         if changed {
             paths.push(out_path);
         }
         if lists_changed {
             paths.push(entries_out_path);
+        }
+        for p in &image_paths {
+            paths.push(p.as_path());
         }
         match autocommit_paths(&paths, total) {
             Ok(c) => c,
@@ -269,6 +397,9 @@ pub fn run_api_sync(
         lists_count: entries_total,
         lists_days,
         lists_out: entries_out_path.to_path_buf(),
+        images_changed,
+        images_count,
+        images_dir,
         committed,
     })
 }
@@ -332,6 +463,53 @@ mod tests {
         }
         let other = BTreeMap::new();
         assert!(!cache_events_unchanged(&out, &other));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_images_classifies_and_skips_unchanged() {
+        fn jpeg(w: u16, h: u16) -> Vec<u8> {
+            let mut b = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
+            b.extend_from_slice(&h.to_be_bytes());
+            b.extend_from_slice(&w.to_be_bytes());
+            b.extend_from_slice(&[0x03, 0x01, 0x22, 0x00]);
+            b
+        }
+        fn png(w: u32, h: u32) -> Vec<u8> {
+            let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+            b.extend_from_slice(&13u32.to_be_bytes());
+            b.extend_from_slice(b"IHDR");
+            b.extend_from_slice(&w.to_be_bytes());
+            b.extend_from_slice(&h.to_be_bytes());
+            b
+        }
+        assert_eq!(image_dims(&jpeg(200, 100)), Some((200, 100, "jpg")));
+        assert_eq!(image_dims(&png(50, 50)), Some((50, 50, "png")));
+        assert_eq!(image_dims(b"not an image"), None);
+
+        let dir = temp_dir("images");
+        let items = vec![
+            ("a".to_string(), jpeg(200, 100)),
+            ("b".to_string(), png(50, 50)),
+            ("c".to_string(), b"junk".to_vec()),
+        ];
+        let (changed, count) = store_images(&dir, &items).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(changed.len(), 2);
+        assert!(dir.join("family-photo.jpg").exists());
+        assert!(dir.join("avatar.png").exists());
+        let (changed2, count2) = store_images(&dir, &items).unwrap();
+        assert_eq!(count2, 2);
+        assert!(changed2.is_empty(), "unchanged images must not rewrite");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("family-photo.jpg"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -412,6 +590,13 @@ mod tests {
         let log = git(&dir, &["log", "--oneline"]);
         let text = String::from_utf8_lossy(&log.stdout);
         assert_eq!(text.lines().count(), 1, "log: {text}");
+        // Subdirectory files (images/*.jpg) resolve the repo by walking up.
+        let sub = dir.join("images");
+        std::fs::create_dir_all(&sub).unwrap();
+        let pic = sub.join("family-photo.jpg");
+        std::fs::write(&pic, b"fake-jpeg").unwrap();
+        assert!(autocommit_paths(&[&pic], 1).unwrap());
+        assert!(!autocommit_paths(&[&pic], 1).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
 
         // No repo: must not raise.

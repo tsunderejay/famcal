@@ -16,6 +16,7 @@
 
 mod api;
 mod cache;
+mod config;
 mod ics;
 mod notify;
 mod serve;
@@ -44,6 +45,9 @@ struct Cli {
     /// Non-event entries cache JSON (default: lists.json next to the events cache).
     #[arg(long, global = true, env = "FAMCAL_LISTS_CACHE", value_name = "PATH")]
     lists_cache: Option<PathBuf>,
+    /// Config TOML (default ~/.config/famcal/config.toml; missing = defaults).
+    #[arg(long, global = true, env = "FAMCAL_CONFIG", value_name = "PATH")]
+    config: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -149,6 +153,16 @@ enum Command {
     },
     /// Print man page(s) (stdout, or files under --out).
     Man(ManArgs),
+    /// Show the effective configuration (config file + defaults).
+    Config {
+        #[arg(long, help = "Print JSON instead of human-readable lines")]
+        json: bool,
+    },
+    /// Pull the family photo + avatar into the cache images folder.
+    Images {
+        #[arg(long, help = "Print JSON instead of human-readable lines")]
+        json: bool,
+    },
     /// Refresh the caches from the FamCal portal API (read-only).
     Sync(SyncArgs),
 }
@@ -359,12 +373,12 @@ struct RemoveArgs {
 
 #[derive(clap::Args, Debug)]
 struct SyncArgs {
-    /// Days into the past to fetch.
-    #[arg(long, default_value_t = 31, value_name = "DAYS")]
-    days_back: u32,
-    /// Days into the future to fetch.
-    #[arg(long, default_value_t = 183, value_name = "DAYS")]
-    days_forward: u32,
+    /// Days into the past to fetch (default: config sync.days-back, else 31).
+    #[arg(long, value_name = "DAYS")]
+    days_back: Option<u32>,
+    /// Days into the future to fetch (default: config sync.days-forward, else 183).
+    #[arg(long, value_name = "DAYS")]
+    days_forward: Option<u32>,
     /// Cache JSON to write (overrides --cache).
     #[arg(long, value_name = "PATH")]
     out: Option<PathBuf>,
@@ -405,6 +419,17 @@ fn entries_path_for(cli: &Cli, events_file: &std::path::Path) -> PathBuf {
 
 fn entries_path(cli: &Cli) -> PathBuf {
     entries_path_for(cli, &cache_path(cli))
+}
+
+fn config_path(cli: &Cli) -> PathBuf {
+    cli.config.clone().unwrap_or_else(default_config_path)
+}
+
+fn images_dir_for(entries_file: &std::path::Path) -> PathBuf {
+    match entries_file.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("images"),
+        _ => PathBuf::from("images"),
+    }
 }
 
 fn parse_date_arg(s: &str, today: NaiveDate) -> Result<NaiveDate, String> {
@@ -733,6 +758,8 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Command::Man(args) => run_man(args),
+        Command::Config { json } => run_config_cmd(&cli, *json),
+        Command::Images { json } => run_images(&cli, *json),
         Command::Sync(args) => run_sync(&cli, args),
     }
 }
@@ -935,13 +962,22 @@ fn sync_after_write(cli: &Cli, no_sync: bool) -> bool {
     let lists_out = entries_path(cli);
     let base_url =
         std::env::var("FAMCAL_API_BASE_URL").unwrap_or_else(|_| api::DEFAULT_BASE_URL.to_string());
+    let cfg = match config::load_config(&config_path(cli)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("famcal: WARNING write succeeded but cache sync failed: {e}");
+            return false;
+        }
+    };
+    let groups = cfg.group_toggles();
     match sync::run_api_sync(
         &base_url,
         &default_credentials_path(),
-        31,
-        183,
+        cfg.days_back().unwrap_or(31),
+        cfg.days_forward().unwrap_or(183),
         &out,
         &lists_out,
+        &groups,
         true,
     ) {
         Ok(_) => true,
@@ -1536,6 +1572,50 @@ fn run_doctor(cli: &Cli, args: &DoctorArgs) -> Result<(), String> {
             ),
         ),
     }
+    let cfg_path = config_path(cli);
+    let toggles = match config::load_config(&cfg_path) {
+        Ok(cfg) => {
+            if cfg_path.exists() {
+                push(
+                    "config file",
+                    "PASS",
+                    format!("parsed {}", cfg_path.display()),
+                );
+            } else {
+                push("config file", "PASS", "absent — built-in defaults".into());
+            }
+            cfg.group_toggles()
+        }
+        Err(e) => {
+            push("config file", "FAIL", e);
+            config::GroupToggles::default()
+        }
+    };
+    let img_dir = images_dir_for(&entries_path(cli));
+    if toggles.images {
+        let n = std::fs::read_dir(&img_dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| e.path().is_file())
+                    .count()
+            })
+            .unwrap_or(0);
+        if n > 0 {
+            push(
+                "images",
+                "PASS",
+                format!("{n} image(s) in {}", img_dir.display()),
+            );
+        } else {
+            push(
+                "images",
+                "WARN",
+                "no images pulled yet (run `famcal sync` or `famcal images`)".into(),
+            );
+        }
+    } else {
+        push("images", "PASS", "disabled by config".into());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1626,6 +1706,98 @@ fn run_doctor(cli: &Cli, args: &DoctorArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn run_config_cmd(cli: &Cli, json: bool) -> Result<(), String> {
+    let path = config_path(cli);
+    let cfg = config::load_config(&path)?;
+    let t = cfg.group_toggles();
+    let days_back = cfg.days_back().unwrap_or(31);
+    let days_forward = cfg.days_forward().unwrap_or(183);
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "config": path.display().to_string(),
+                "exists": path.exists(),
+                "groups": {
+                    "events": t.events,
+                    "birthdays": t.birthdays,
+                    "shopping": t.shopping,
+                    "tasks": t.task,
+                    "notes": t.memo,
+                    "trips": t.trip,
+                    "recipes": t.recipes,
+                    "images": t.images,
+                },
+                "sync": {"daysBack": days_back, "daysForward": days_forward},
+            })
+        );
+    } else {
+        println!(
+            "# effective config ({}: {})",
+            path.display(),
+            if path.exists() {
+                "loaded"
+            } else {
+                "missing — defaults"
+            }
+        );
+        println!("[groups]");
+        println!("events = {}", t.events);
+        println!("birthdays = {}", t.birthdays);
+        println!("shopping = {}", t.shopping);
+        println!("tasks = {}", t.task);
+        println!("notes = {}", t.memo);
+        println!("trips = {}", t.trip);
+        println!("recipes = {}", t.recipes);
+        println!("images = {}", t.images);
+        println!("[sync]");
+        println!("days-back = {days_back}");
+        println!("days-forward = {days_forward}");
+    }
+    Ok(())
+}
+
+fn run_images(cli: &Cli, json: bool) -> Result<(), String> {
+    let cfg = config::load_config(&config_path(cli))?;
+    let dir = images_dir_for(&entries_path(cli));
+    if !cfg.group_toggles().images {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"enabled": false, "count": 0, "changed": 0, "dir": dir.display().to_string()})
+            );
+        } else {
+            println!("famcal: images disabled by config (groups.images = false)");
+        }
+        return Ok(());
+    }
+    let mut client = write_client()?;
+    let (changed, count) = sync::pull_images(&mut client, &dir)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "enabled": true,
+                "count": count,
+                "changed": changed.len(),
+                "dir": dir.display().to_string(),
+                "files": changed.iter().map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()).collect::<Vec<_>>(),
+            })
+        );
+    } else if changed.is_empty() {
+        println!(
+            "famcal: images up to date ({count} image(s) in {})",
+            dir.display()
+        );
+    } else {
+        for p in &changed {
+            println!("famcal: updated {}", p.display());
+        }
+        println!("famcal: {count} image(s) in {}", dir.display());
+    }
+    Ok(())
+}
+
 fn run_sync(cli: &Cli, args: &SyncArgs) -> Result<(), String> {
     let credentials_path = args
         .credentials
@@ -1634,6 +1806,18 @@ fn run_sync(cli: &Cli, args: &SyncArgs) -> Result<(), String> {
     if args.store_credentials {
         return store_credentials(&credentials_path);
     }
+    let cfg = config::load_config(&config_path(cli))?;
+    let groups = cfg.group_toggles();
+    let days_back = args
+        .days_back
+        .map(i64::from)
+        .or_else(|| cfg.days_back())
+        .unwrap_or(31);
+    let days_forward = args
+        .days_forward
+        .map(i64::from)
+        .or_else(|| cfg.days_forward())
+        .unwrap_or(183);
     let out = args
         .out
         .clone()
@@ -1648,10 +1832,11 @@ fn run_sync(cli: &Cli, args: &SyncArgs) -> Result<(), String> {
     let outcome = sync::run_api_sync(
         &base_url,
         &credentials_path,
-        i64::from(args.days_back),
-        i64::from(args.days_forward),
+        days_back,
+        days_forward,
         &out,
         &lists_out,
+        &groups,
         !args.no_autocommit,
     )?;
     if args.json {
@@ -1682,6 +1867,13 @@ fn run_sync(cli: &Cli, args: &SyncArgs) -> Result<(), String> {
                 outcome.lists_days,
                 outcome.lists_out.display(),
                 outcome.source
+            );
+        }
+        if outcome.images_changed {
+            println!(
+                "famcal: updated {} image(s) in {}",
+                outcome.images_count,
+                outcome.images_dir.display()
             );
         }
         if outcome.committed {

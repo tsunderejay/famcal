@@ -1,6 +1,6 @@
 [package]
 name = "famcal"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "FamCal CLI: sync events from the FamCal portal API into a local JSON cache and query them (today/next/upcoming/search) for scripts"
@@ -15,6 +15,7 @@ clap = { version = "4", features = ["derive", "env", "wrap_help"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "multipart"] }
 rpassword = "7"
 tiny_http = "0.12"
+toml = "0.8"
 clap_complete = "4"
 clap_mangen = "0.2"
 serde = { version = "1", features = ["derive"] }

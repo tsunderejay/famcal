@@ -352,6 +352,41 @@ fn write_validation_paths_fail_before_network() {
 }
 
 #[test]
+fn config_command_and_bad_config() {
+    let dir = std::env::temp_dir().join(format!("famcal-cfg-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = dir.join("config.toml");
+    std::fs::write(&cfg, "[groups]\nshopping = false\nimages = false\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_famcal"))
+        .arg("--config")
+        .arg(&cfg)
+        .args(["config", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["groups"]["shopping"], serde_json::json!(false));
+    assert_eq!(v["groups"]["images"], serde_json::json!(false));
+    assert_eq!(v["groups"]["events"], serde_json::json!(true));
+
+    // Invalid config fails sync before any network use.
+    std::fs::write(&cfg, "[groups]\nbogus = true\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_famcal"))
+        .arg("--config")
+        .arg(&cfg)
+        .args(["sync"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid config"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn export_completions_man_doctor() {
     let cache = temp_cache("export", &fixture());
     let run_c = |args: &[&str]| {

@@ -35,6 +35,10 @@ Compatibility rules adopted up front, all kept:
   atomically (temp + rename, 0600, parent 0700) only when contents
   changed. The plugin's Python did the same; the Rust output was diffed
   against it (identical `eventsByDay` on live data, 22 occurrences).
+- **Config toggles** (`config.toml`, all on by default) gate exactly
+  what sync pulls: each calendar group and the image downloads
+  (family photo/avatar classified by dimensions into `<cache>/images/`).
+  CLI flags override config sync-window days; unknown keys are errors.
 - **Reads are cache-only** and mirror `Model.js` semantics exactly,
   including its quirks: `next` counts ongoing events and all-day today
   (startMin 0); `upcoming` drops today's already-*started* timed events

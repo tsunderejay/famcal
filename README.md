@@ -56,6 +56,8 @@ read only the caches — they never touch the network. `sync`, `add`,
 | `famcal edit (--id ID \| --on DATE --title TEXT) [opts]` | Edit an event's title/times/note/recurrence/reminders/members/visibility/photos (unset fields preserved) |
 | `famcal remove (--id ID \| --on DATE --title TEXT) [--yes]` | Delete an event (whole series if recurring); prompts unless `--yes` |
 | `famcal notify [--lead MINUTES] [--dry-run] [--json]` | Desktop notification 30 min before each timed event (deduped via `notify-state.json`) |
+| `famcal config [--json]` | Show effective config (groups/images toggles + sync window from `config.toml`) |
+| `famcal images [--json]` | Pull family photo + avatar into `<cache>/images/` (honours `groups.images`) |
 | `famcal members [--json]` | Live family member list (names/emails from the portal) |
 | `famcal export [--from D] [--to D] [--out FILE]` | iCalendar (.ics) feed of cached events to stdout/file |
 | `famcal serve [--host IP] [--port N]` | Read-only HTTP JSON API over the caches (+ `/feed.ics`); loopback by default |
@@ -105,7 +107,7 @@ systemd timers were switched and the Python deleted. The owner
 spot-checked each stage live (including creating/deleting real events
 at their request) before authorizing the next.
 
-Status: v0.3.0 — event gets (incl. notes/reminders), read commands for every
+Status: v0.4.0 — event gets (incl. notes/reminders), read commands for every
 other calendar group (shopping/task/memo/trip/recipes), the API sync,
 event writes with photo attach (`add`/`edit`/`remove`, verified by live
 create→edit→delete round-trips), `notify`, `members`, `.ics` export,

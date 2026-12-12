@@ -195,6 +195,49 @@ pub fn run(host: &str, port: u16, cache_path: &Path, entries_path: &Path) -> Res
             None => (url.clone(), String::new()),
         };
         let query = parse_query(&qs);
+        if let Some(name) = path.strip_prefix("/images/") {
+            let allowed = [
+                "family-photo.jpg",
+                "family-photo.png",
+                "avatar.jpg",
+                "avatar.png",
+            ];
+            let img_dir = entries_path
+                .parent()
+                .map(|p| p.join("images"))
+                .unwrap_or_else(|| std::path::PathBuf::from("images"));
+            let (status, bytes, ct) = if allowed.contains(&name) {
+                match std::fs::read(img_dir.join(name)) {
+                    Ok(b) => (
+                        200,
+                        b,
+                        if name.ends_with(".png") {
+                            "image/png"
+                        } else {
+                            "image/jpeg"
+                        },
+                    ),
+                    Err(_) => (
+                        404,
+                        br#"{"error":"image not found"}"#.to_vec(),
+                        "application/json",
+                    ),
+                }
+            } else {
+                (
+                    404,
+                    br#"{"error":"unknown image"}"#.to_vec(),
+                    "application/json",
+                )
+            };
+            let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], ct.as_bytes())
+                .expect("static header");
+            let response = tiny_http::Response::from_data(bytes)
+                .with_status_code(status)
+                .with_header(header);
+            let _ = req.respond(response);
+            continue;
+        }
         let (status, body, content_type) = if path == "/health" {
             json_ok(&json!({"ok": true}))
         } else {
