@@ -11,6 +11,11 @@ The cache format and location are unchanged
 same file; its systemd timers now run this binary. Full details,
 credentials, output shapes, and the migration plan: [docs/usage.md](docs/usage.md).
 
+> **Authorship:** this project was written by an AI coding assistant
+> (Muse Ember via OpenCode), directed and verified live by the repository
+> owner. Design decisions, dead ends, and verification evidence are recorded
+> in [docs/design.md](docs/design.md).
+
 ## Quickstart
 
 ```bash
@@ -27,8 +32,9 @@ famcal today --json             # stable JSON for scripts
 ```
 
 Get commands (`today`, `next`, `upcoming`, `on`, `between`, `search`,
-`status`) read only the cache — they never touch the network. `sync` is the
-only command that does.
+`status`, `shopping`, `tasks`, `notes`, `trips`, `recipes`) and `notify`
+read only the caches — they never touch the network. `sync`, `add`,
+`edit`, and `remove` talk to the portal API.
 
 ## Commands
 
@@ -64,6 +70,35 @@ cargo test        # unit tests (API port, cache queries) + CLI integration tests
 cargo clippy --all-targets
 cargo fmt --check
 ```
+
+## How this was built (AI-assisted)
+
+Built in a single live session with an AI coding assistant, directed by
+the repository owner, who set the order of work (simple gets first, then
+reads for every calendar group, then writes, then notify + plugin
+migration) and made the calls on scope (Google Calendar sync deferred,
+to check FamCal's terms before any publishing).
+
+The starting point was existing, working code — the owner's Omarchy
+clock plugin Python (`famcal_api.py`/`famcal_sync.py`/`famcal_notify.py`)
+and `Model.js` query logic. The assistant ported those faithfully,
+keeping the cache file/format, the keyring entry, and the notify state
+file identical so the migration was drop-in. What the Python code did
+*not* have — writes — the assistant reverse-engineered from the portal
+web app's own JavaScript bundles (found `createEvent` and its exact
+payload), then found the missing `editType`/`deleteType: "allEvents"`
+fields by probing rejected requests against sacrificial test events it
+created, edited, and deleted live. (Details and dead ends:
+[docs/design.md](docs/design.md).)
+
+Verification was deliberately redundant: every feature was checked
+against an independent implementation where one existed (Rust sync
+output byte-identical `eventsByDay` to the Python sync; `next`/`upcoming`
+matched the plugin's `Model.js` under Node on the real cache), covered
+by automated tests, and exercised live on the real calendar before the
+systemd timers were switched and the Python deleted. The owner
+spot-checked each stage live (including creating/deleting real events
+at their request) before authorizing the next.
 
 Status: v0.2.0 — event gets, read commands for every other calendar group
 (shopping/task/memo/trip/recipes), the API sync, and event writes

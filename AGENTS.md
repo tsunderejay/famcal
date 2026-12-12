@@ -13,8 +13,10 @@ non-event entries live in sibling `lists.json` (Rust sync only).
 - Test: `cargo test` (unit + CLI integration), `cargo clippy --all-targets`, `cargo fmt --check`
 - Run: `famcal <command> --help`; dev binary at `target/release/famcal`
 
-Docs: [README.md](README.md) (overview/quickstart), [docs/usage.md](docs/usage.md)
-(commands, cache format, credentials, sync behavior, roadmap).
+Docs: [README.md](README.md) (overview/quickstart, AI authorship),
+[docs/usage.md](docs/usage.md) (commands, cache format, credentials, sync
+behavior, roadmap), [docs/design.md](docs/design.md) (design decisions,
+reverse-engineering findings, dead ends, verification evidence).
 
 Keep README/docs in sync when commands, defaults, or the cache format change.
-ICS source and notifications are not ported yet — see docs/usage.md.
+ICS source and shopping/task/memo writes are not ported yet — see docs/usage.md.
