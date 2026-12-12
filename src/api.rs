@@ -468,6 +468,7 @@ pub fn normalize_occurrence(entry: &Value, detail: Option<&Value>) -> Option<Eve
         location: sanitize(first_value(&merged, &LOCATION_KEYS), LOCATION_MAX),
         content,
         reminders,
+        id: entry_id_of(&merged),
     })
 }
 

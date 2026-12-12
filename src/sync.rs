@@ -439,6 +439,7 @@ mod tests {
                 location: String::new(),
                 content: None,
                 reminders: None,
+                id: None,
             }],
         );
         m

@@ -38,6 +38,10 @@ pub struct Event {
     /// Portal `evAlarmsString` verbatim when non-default (e.g. `0:0:-30`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reminders: Option<String>,
+    /// Server `dataID` (for CLI edit/remove by `--id`); absent in
+    /// caches written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 /// One event occurrence flattened with its day — the CLI's output unit.
@@ -54,6 +58,8 @@ pub struct Occurrence {
     pub content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reminders: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 impl Occurrence {
@@ -67,6 +73,7 @@ impl Occurrence {
             location: ev.location.clone(),
             content: ev.content.clone(),
             reminders: ev.reminders.clone(),
+            id: ev.id.clone(),
         }
     }
 }
@@ -303,6 +310,9 @@ fn clean_event(v: &serde_json::Value) -> Option<Event> {
         .and_then(|t| t.as_str())
         .map(|s| s.trim().chars().take(64).collect::<String>())
         .filter(|s| !s.is_empty() && s != "0:0:0");
+    let id = clean_scalar_string(obj.get("id"))
+        .filter(|s| !s.is_empty())
+        .map(|s: String| s.chars().take(80).collect::<String>());
     Some(Event {
         title,
         start: clean_time("start"),
@@ -311,6 +321,7 @@ fn clean_event(v: &serde_json::Value) -> Option<Event> {
         location: location_raw.chars().take(LOCATION_MAX).collect(),
         content,
         reminders,
+        id,
     })
 }
 
@@ -774,7 +785,7 @@ mod tests {
             r#"{"eventsByDay":{
               "2026-12-12":[
                 {"title":"","start":null,"end":null,"allDay":true,"location":""},
-                {"title":"Kept","start":"9am","end":"25:00","allDay":"yes","location":123},
+                {"title":"Kept","id":42,"start":"9am","end":"25:00","allDay":"yes","location":123},
                 "junk", 42],
               "2026-13-01":[{"title":"Bad month","start":null,"end":null,"allDay":true,"location":""}]
             }}"#,
@@ -786,6 +797,7 @@ mod tests {
         assert_eq!(ev.end, None);
         assert!(!ev.all_day);
         assert_eq!(ev.location, "");
+        assert_eq!(ev.id.as_deref(), Some("42"));
     }
 
     #[test]
