@@ -130,6 +130,18 @@ enum Command {
     Trips(KindArgs),
     /// Recipes from the calendar.
     Recipes(KindArgs),
+    /// Create a new shopping list (then refresh the caches).
+    ShoppingNew(ShoppingNewArgs),
+    /// Add an item to a shopping list (list by ID or title from cache).
+    ShoppingAdd(ShoppingAddArgs),
+    /// Toggle a shopping item between checked and unchecked.
+    ShoppingToggle(ShoppingToggleArgs),
+    /// Delete a shopping item, or the whole list when no item is given.
+    ShoppingRemove(ShoppingRemoveArgs),
+    /// Create a memo/note (then refresh the caches).
+    MemoAdd(MemoAddArgs),
+    /// Delete a memo by ID or title/first-line match.
+    MemoRemove(MemoRemoveArgs),
     /// Create a new calendar event (then refresh the caches).
     Add(AddArgs),
     /// Edit an existing event by ID or by day+title match.
@@ -364,6 +376,84 @@ struct EditArgs {
 struct RemoveArgs {
     #[command(flatten)]
     selector: SelectorArgs,
+    /// Delete without prompting (required in non-interactive shells).
+    #[arg(long)]
+    yes: bool,
+    /// Do not refresh the local caches after deleting.
+    #[arg(long)]
+    no_sync: bool,
+    #[arg(long, help = "Print a JSON summary instead of human-readable lines")]
+    json: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct ShoppingNewArgs {
+    /// List title.
+    title: String,
+    /// Do not refresh the local caches after creating.
+    #[arg(long)]
+    no_sync: bool,
+    #[arg(long, help = "Print a JSON summary instead of human-readable lines")]
+    json: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct ShoppingAddArgs {
+    /// List ID or exact title (from the local cache).
+    list: String,
+    /// Item title.
+    item: String,
+    /// Do not refresh the local caches after adding.
+    #[arg(long)]
+    no_sync: bool,
+    #[arg(long, help = "Print a JSON summary instead of human-readable lines")]
+    json: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct ShoppingToggleArgs {
+    /// List ID or exact title (from the local cache).
+    list: String,
+    /// Item ID or exact title (from the local cache).
+    item: String,
+    /// Do not refresh the local caches after toggling.
+    #[arg(long)]
+    no_sync: bool,
+    #[arg(long, help = "Print a JSON summary instead of human-readable lines")]
+    json: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct ShoppingRemoveArgs {
+    /// List ID or exact title (from the local cache).
+    list: String,
+    /// Item ID or exact title to delete; omit to delete the whole list.
+    item: Option<String>,
+    /// Delete without prompting (required in non-interactive shells).
+    #[arg(long)]
+    yes: bool,
+    /// Do not refresh the local caches after deleting.
+    #[arg(long)]
+    no_sync: bool,
+    #[arg(long, help = "Print a JSON summary instead of human-readable lines")]
+    json: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct MemoAddArgs {
+    /// Memo text.
+    text: String,
+    /// Do not refresh the local caches after creating.
+    #[arg(long)]
+    no_sync: bool,
+    #[arg(long, help = "Print a JSON summary instead of human-readable lines")]
+    json: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct MemoRemoveArgs {
+    /// Memo ID or title/first-line match (from the local cache).
+    selector: String,
     /// Delete without prompting (required in non-interactive shells).
     #[arg(long)]
     yes: bool,
@@ -780,6 +870,12 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Notes(args) => run_kind(&cli, "memo", args, today),
         Command::Trips(args) => run_kind(&cli, "trip", args, today),
         Command::Recipes(args) => run_kind(&cli, "recipes", args, today),
+        Command::ShoppingNew(args) => run_shopping_new(&cli, args, today),
+        Command::ShoppingAdd(args) => run_shopping_add(&cli, args),
+        Command::ShoppingToggle(args) => run_shopping_toggle(&cli, args),
+        Command::ShoppingRemove(args) => run_shopping_remove(&cli, args),
+        Command::MemoAdd(args) => run_memo_add(&cli, args, today),
+        Command::MemoRemove(args) => run_memo_remove(&cli, args),
         Command::Status { json } => status(&cli, *json),
         Command::Add(args) => run_add(&cli, args, today),
         Command::Edit(args) => run_edit(&cli, args, today),
@@ -1399,6 +1495,236 @@ fn run_remove(cli: &Cli, args: &RemoveArgs, today: NaiveDate) -> Result<(), Stri
         Some(located.data_id.clone()),
         &title,
         &located.date,
+        synced,
+    )
+}
+
+fn print_list_result(
+    json: bool,
+    action: &str,
+    data_id: Option<serde_json::Value>,
+    title: &str,
+    synced: bool,
+) -> Result<(), String> {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "action": action,
+                "dataID": data_id,
+                "title": title,
+                "synced": synced,
+            })
+        );
+    } else {
+        let id_str = match &data_id {
+            Some(v) => format!(
+                " {}",
+                match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                }
+            ),
+            None => String::new(),
+        };
+        println!("famcal: {action}{id_str} \"{title}\"");
+    }
+    Ok(())
+}
+
+fn confirm_delete(yes: bool, what: &str) -> Result<bool, String> {
+    use std::io::IsTerminal;
+    if yes {
+        return Ok(true);
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(
+            "refusing to delete without confirmation in a non-interactive shell: pass --yes"
+                .to_string(),
+        );
+    }
+    println!("{what}?");
+    print!("[y/N] ");
+    std::io::stdout().flush().ok();
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| format!("reading confirmation failed: {e}"))?;
+    Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
+}
+
+fn load_shopping_list(cli: &Cli, selector: &str) -> Result<(String, cache::EntryData), String> {
+    let loaded = load_entries(&entries_path(cli))?;
+    cache::find_shopping_list(&loaded.entries_by_day, selector)
+        .ok_or_else(|| format!("shopping list {selector:?} not found in cache (run `famcal sync`)"))
+}
+
+fn run_shopping_new(cli: &Cli, args: &ShoppingNewArgs, _today: NaiveDate) -> Result<(), String> {
+    let title = args.title.trim();
+    if title.is_empty() {
+        return Err("title must not be empty".to_string());
+    }
+    let mut client = write_client()?;
+    let payload = api::build_shopping_list_payload(title);
+    let resp = client.create_event(&payload)?;
+    let data_id = api::find_key(&resp, "dataID").cloned();
+    let synced = sync_after_write(cli, args.no_sync);
+    print_list_result(args.json, "created shopping list", data_id, title, synced)
+}
+
+fn run_shopping_add(cli: &Cli, args: &ShoppingAddArgs) -> Result<(), String> {
+    let item = args.item.trim();
+    if item.is_empty() {
+        return Err("item must not be empty".to_string());
+    }
+    let (_day, list) = load_shopping_list(cli, &args.list)?;
+    let list_id = list
+        .id
+        .clone()
+        .ok_or_else(|| "shopping list has no ID in cache (run `famcal sync`)".to_string())?;
+    let mut client = write_client()?;
+    let payload = api::build_shopping_item_payload(&serde_json::Value::String(list_id), item);
+    let resp = client.create_event(&payload)?;
+    let data_id = api::find_key(&resp, "dataID").cloned();
+    let synced = sync_after_write(cli, args.no_sync);
+    print_list_result(
+        args.json,
+        "added item to shopping list",
+        data_id,
+        item,
+        synced,
+    )
+}
+
+fn run_shopping_toggle(cli: &Cli, args: &ShoppingToggleArgs) -> Result<(), String> {
+    let (day, list) = load_shopping_list(cli, &args.list)?;
+    let item = cache::find_shopping_item(&list, &args.item).ok_or_else(|| {
+        format!(
+            "item {:?} not found in shopping list {:?} (run `famcal sync`)",
+            args.item, list.title
+        )
+    })?;
+    let item_id = item
+        .id
+        .clone()
+        .ok_or_else(|| "shopping item has no ID in cache (run `famcal sync`)".to_string())?;
+    let done = item.done == Some(true) || item.status == Some(1);
+    let date = NaiveDate::parse_from_str(&day, "%Y-%m-%d")
+        .map_err(|e| format!("bad cache day {day:?}: {e}"))?;
+    let mut client = write_client()?;
+    let detail = client.fetch_record_detail(date, &item_id)?.ok_or_else(|| {
+        format!("could not fetch live record for item {item_id} (run `famcal sync` and retry)")
+    })?;
+    let payload =
+        api::build_item_status_edit(&detail, &serde_json::Value::String(item_id.clone()), !done);
+    client.edit_event(&payload)?;
+    let synced = sync_after_write(cli, args.no_sync);
+    print_list_result(
+        args.json,
+        if done {
+            "unchecked item"
+        } else {
+            "checked item"
+        },
+        Some(serde_json::Value::String(item_id)),
+        &item.title,
+        synced,
+    )
+}
+
+fn run_shopping_remove(cli: &Cli, args: &ShoppingRemoveArgs) -> Result<(), String> {
+    let (_day, list) = load_shopping_list(cli, &args.list)?;
+    let list_id = list
+        .id
+        .clone()
+        .ok_or_else(|| "shopping list has no ID in cache (run `famcal sync`)".to_string())?;
+    let mut client = write_client()?;
+    if let Some(item_selector) = &args.item {
+        let item = cache::find_shopping_item(&list, item_selector).ok_or_else(|| {
+            format!(
+                "item {:?} not found in shopping list {:?} (run `famcal sync`)",
+                item_selector, list.title
+            )
+        })?;
+        let item_id = item
+            .id
+            .clone()
+            .ok_or_else(|| "shopping item has no ID in cache (run `famcal sync`)".to_string())?;
+        let what = format!(
+            "Delete item {:?} from shopping list {:?}",
+            item.title, list.title
+        );
+        if !confirm_delete(args.yes, &what)? {
+            println!("famcal: not deleted");
+            return Ok(());
+        }
+        client.delete_event(&serde_json::Value::String(item_id.clone()))?;
+        let synced = sync_after_write(cli, args.no_sync);
+        return print_list_result(
+            args.json,
+            "deleted shopping item",
+            Some(serde_json::Value::String(item_id)),
+            &item.title,
+            synced,
+        );
+    }
+    let what = format!("Delete shopping list {:?}", list.title);
+    if !confirm_delete(args.yes, &what)? {
+        println!("famcal: not deleted");
+        return Ok(());
+    }
+    client.delete_event(&serde_json::Value::String(list_id.clone()))?;
+    let synced = sync_after_write(cli, args.no_sync);
+    print_list_result(
+        args.json,
+        "deleted shopping list",
+        Some(serde_json::Value::String(list_id)),
+        &list.title,
+        synced,
+    )
+}
+
+fn run_memo_add(cli: &Cli, args: &MemoAddArgs, today: NaiveDate) -> Result<(), String> {
+    let text = args.text.trim();
+    if text.is_empty() {
+        return Err("memo text must not be empty".to_string());
+    }
+    let mut client = write_client()?;
+    let payload = api::build_memo_payload(text, &date_key(today));
+    let resp = client.create_event(&payload)?;
+    let data_id = api::find_key(&resp, "dataID").cloned();
+    let synced = sync_after_write(cli, args.no_sync);
+    let title = text.lines().next().unwrap_or("").trim();
+    print_list_result(args.json, "created memo", data_id, title, synced)
+}
+
+fn run_memo_remove(cli: &Cli, args: &MemoRemoveArgs) -> Result<(), String> {
+    let loaded = load_entries(&entries_path(cli))?;
+    let (_day, memo) =
+        cache::find_memo(&loaded.entries_by_day, &args.selector).ok_or_else(|| {
+            format!(
+                "memo {:?} not found in cache (run `famcal sync`)",
+                args.selector
+            )
+        })?;
+    let memo_id = memo
+        .id
+        .clone()
+        .ok_or_else(|| "memo has no ID in cache (run `famcal sync`)".to_string())?;
+    let what = format!("Delete memo {:?}", memo.title);
+    if !confirm_delete(args.yes, &what)? {
+        println!("famcal: not deleted");
+        return Ok(());
+    }
+    let mut client = write_client()?;
+    client.delete_event(&serde_json::Value::String(memo_id.clone()))?;
+    let synced = sync_after_write(cli, args.no_sync);
+    print_list_result(
+        args.json,
+        "deleted memo",
+        Some(serde_json::Value::String(memo_id)),
+        &memo.title,
         synced,
     )
 }

@@ -921,6 +921,111 @@ pub fn entries_of_kind(
         .collect()
 }
 
+/// Find a shopping list in the entries cache by ID (exact), then exact
+/// title, then unique case-insensitive title substring. Returns the
+/// day key it was grouped under plus the entry.
+pub fn find_shopping_list(
+    by_day: &BTreeMap<String, Vec<EntryData>>,
+    selector: &str,
+) -> Option<(String, EntryData)> {
+    let mut all: Vec<(String, EntryData)> = Vec::new();
+    for (day, entries) in by_day {
+        for e in entries {
+            if e.kind == "shopping" {
+                all.push((day.clone(), e.clone()));
+            }
+        }
+    }
+    if let Some(found) = all.iter().find(|(_, e)| e.id.as_deref() == Some(selector)) {
+        return Some(found.clone());
+    }
+    if let Some(found) = all.iter().find(|(_, e)| e.title == selector) {
+        return Some(found.clone());
+    }
+    let query = selector.to_lowercase();
+    let partial: Vec<&(String, EntryData)> = all
+        .iter()
+        .filter(|(_, e)| e.title.to_lowercase().contains(&query))
+        .collect();
+    if partial.len() == 1 {
+        return Some(partial[0].clone());
+    }
+    None
+}
+
+/// Find an item inside a list (recursive through children) by ID
+/// (exact), then exact title, then unique case-insensitive substring.
+pub fn find_shopping_item(list: &EntryData, selector: &str) -> Option<EntryItem> {
+    fn walk<'a>(items: &'a [EntryItem], out: &mut Vec<&'a EntryItem>) {
+        for item in items {
+            out.push(item);
+            walk(&item.children, out);
+        }
+    }
+    let mut all: Vec<&EntryItem> = Vec::new();
+    walk(&list.items, &mut all);
+    if let Some(found) = all.iter().find(|i| i.id.as_deref() == Some(selector)) {
+        return Some((*found).clone());
+    }
+    if let Some(found) = all.iter().find(|i| i.title == selector) {
+        return Some((*found).clone());
+    }
+    let query = selector.to_lowercase();
+    let partial: Vec<&&EntryItem> = all
+        .iter()
+        .filter(|i| i.title.to_lowercase().contains(&query))
+        .collect();
+    if partial.len() == 1 {
+        return Some((*partial[0]).clone());
+    }
+    None
+}
+
+/// Find a memo in the entries cache by ID (exact), then exact title or
+/// content first line, then unique case-insensitive substring of
+/// title/content. Returns the day key plus the entry.
+pub fn find_memo(
+    by_day: &BTreeMap<String, Vec<EntryData>>,
+    selector: &str,
+) -> Option<(String, EntryData)> {
+    let mut all: Vec<(String, EntryData)> = Vec::new();
+    for (day, entries) in by_day {
+        for e in entries {
+            if e.kind == "memo" {
+                all.push((day.clone(), e.clone()));
+            }
+        }
+    }
+    if let Some(found) = all.iter().find(|(_, e)| e.id.as_deref() == Some(selector)) {
+        return Some(found.clone());
+    }
+    if let Some(found) = all.iter().find(|(_, e)| {
+        e.title == selector
+            || e.content
+                .as_deref()
+                .map(|c| c.lines().next().unwrap_or("").trim())
+                == Some(selector)
+    }) {
+        return Some(found.clone());
+    }
+    let query = selector.to_lowercase();
+    let partial: Vec<&(String, EntryData)> = all
+        .iter()
+        .filter(|(_, e)| {
+            e.title.to_lowercase().contains(&query)
+                || e.content
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&query)
+        })
+        .collect();
+    if partial.len() == 1 {
+        return Some(partial[0].clone());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1105,6 +1210,89 @@ mod tests {
             1,
             "query is case-insensitive over content"
         );
+    }
+
+    #[test]
+    fn finders_match_id_title_and_substring() {
+        let item = |id: &str, title: &str, status: i64, children: Vec<EntryItem>| EntryItem {
+            id: Some(id.to_string()),
+            title: title.to_string(),
+            time: None,
+            done: Some(status == 1),
+            status: Some(status),
+            priority: None,
+            children,
+        };
+        let list = EntryData {
+            kind: "shopping".to_string(),
+            id: Some("list-1".to_string()),
+            title: "Groceries".to_string(),
+            start: None,
+            end: None,
+            all_day: true,
+            content: None,
+            status: Some(10),
+            priority: None,
+            items: vec![
+                item("item-1", "Milk", 0, vec![]),
+                item(
+                    "item-2",
+                    "Eggs",
+                    1,
+                    vec![item("item-3", "Free range dozen", 0, vec![])],
+                ),
+            ],
+            comments: vec![],
+        };
+        let memo = EntryData {
+            kind: "memo".to_string(),
+            id: Some("memo-1".to_string()),
+            title: "Plumber".to_string(),
+            start: None,
+            end: None,
+            all_day: true,
+            content: Some("Plumber\nAsk about boiler".to_string()),
+            status: None,
+            priority: None,
+            items: vec![],
+            comments: vec![],
+        };
+        let mut by_day: BTreeMap<String, Vec<EntryData>> = BTreeMap::new();
+        by_day.insert("2026-12-14".to_string(), vec![list.clone(), memo]);
+
+        assert_eq!(
+            find_shopping_list(&by_day, "list-1")
+                .unwrap()
+                .1
+                .id
+                .as_deref(),
+            Some("list-1")
+        );
+        assert_eq!(
+            find_shopping_list(&by_day, "Groceries").unwrap().0,
+            "2026-12-14"
+        );
+        assert!(find_shopping_list(&by_day, "groc").is_some());
+        assert!(find_shopping_list(&by_day, "nope").is_none());
+
+        assert_eq!(find_shopping_item(&list, "item-1").unwrap().title, "Milk");
+        assert_eq!(
+            find_shopping_item(&list, "Free range dozen")
+                .unwrap()
+                .id
+                .as_deref(),
+            Some("item-3"),
+            "nested child items are found"
+        );
+        assert!(find_shopping_item(&list, "missing").is_none());
+
+        assert_eq!(
+            find_memo(&by_day, "memo-1").unwrap().1.id.as_deref(),
+            Some("memo-1")
+        );
+        assert!(find_memo(&by_day, "Plumber").is_some());
+        assert!(find_memo(&by_day, "boiler").is_some());
+        assert!(find_memo(&by_day, "nope").is_none());
     }
 
     #[test]

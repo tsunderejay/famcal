@@ -301,14 +301,44 @@ famcal remove --id <DATAID> --yes                    # scripts/CI
   event. There is no occurrence-scoped edit.
 - **Remove** without `--yes` prompts on a terminal and refuses outright
   in non-interactive shells (validation happens before any network call).
-- Shopping/task/memo/trip/recipe **writes are not exposed** — their
-  endpoints aren't in the web calendar bundle (mobile-app territory);
-  reads for all of them are in the commands above.
+- Shopping lists and memos **are writable** via the same generic
+  record endpoints (`createEvent`/`editEvent`/`deleteEvent` with
+  `dataType`/`dataShowType` discriminators; see below). Task/trip/
+  recipe writes are not exposed yet (no live samples to model their
+  payloads from); reads for all groups are in the commands above.
 
 Verified live (Dec 2026): create → cache-visible → edit (title) →
 delete (gone), via both `--id` and `--on/--title` selectors; all-day
 weekly `COUNT=2` produced exactly two occurrences with note/reminder
 saved as sent, and series delete removed both.
+
+### Writing shopping lists and memos
+
+Shopping lists are unified records (`dataType: 0`, `dataShowType:
+"shopping"`, `tskIsList: 1`); items are child records with
+`tskForeignID` pointing at the list and `tskStatus` 0/1 =
+unchecked/checked. Memos are `dataType: 1` with `dataContent` text.
+The same generic create/edit/delete endpoints handle them:
+
+```bash
+famcal shopping-new "Groceries"
+famcal shopping-add Groceries "Milk"          # list by ID or exact title (cache)
+famcal shopping-toggle Groceries Milk         # flip checked state
+famcal shopping-remove Groceries Milk         # delete one item…
+famcal shopping-remove Groceries --yes        # …or the whole list
+famcal memo-add "Call the plumber about the boiler"
+famcal memo-remove <ID-or-title-or-first-line> --yes
+```
+
+Selectors resolve against the local cache (ID exact, then title
+exact, then unique substring), so run `famcal sync` first after
+changing lists on the phone. Toggles fetch the item's full live
+record and flip only `tskStatus`, preserving other fields. Like
+event writes, these refresh both caches afterwards (unless
+`--no-sync`) and are subject to the server-side create quota
+described under Sync — while it's exhausted they fail cleanly with
+the server's message and existing data is untouched (phone-created
+changes are unaffected).
 
 ### API only (ICS removed)
 
@@ -329,14 +359,15 @@ cache. Event writes (`add`/`edit`/`remove` via `createEvent`/`editEvent`/
 `deleteEvent`, with the server-required `editType`/`deleteType:
 "allEvents"`) added in v0.2.0 and verified live by create→edit→delete
 round-trips (also via the `--on/--title` selector and for all-day +
-recurring events). Shopping/task/memo writes remain unexposed (endpoints
-not present in the web bundle).
+recurring events). Shopping/memo writes added via the same generic
+record endpoints (payloads modeled on live records; live round-trip
+verification pending the server create quota resetting — see Sync).
 
 v0.3.0 added event `content`/`reminders` in reads, `members`, photo
 attach (`--photo`), `export` (.ics feed), `serve` (HTTP JSON + /feed.ics),
 `doctor`, and shell completions/man pages; ICS sync was removed (API-only).
 
-Not yet: shopping/task/memo writes (endpoints not in the web bundle).
+Not yet: task/trip/recipe writes (payloads unmodeled — no live samples yet).
 The plugin migration is done: its systemd units
 (`famcal-sync.*` / `famcal-notify.*`) now run this binary, and the
 plugin's Python sync/notify scripts (and their tests) are removed — the

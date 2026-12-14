@@ -55,6 +55,11 @@ read only the caches — they never touch the network. `sync`, `add`,
 | `famcal add "<TITLE>" [opts] [--json]` | Create an event (`--start/--end`, `--all-day`, `--repeat`, `--remind`, `--note`, `--who/--notify`, `--private`, `--photo`), then refresh caches |
 | `famcal edit (--id ID \| --on DATE --title TEXT) [opts]` | Edit an event's title/times/note/recurrence/reminders/members/visibility/photos (unset fields preserved) |
 | `famcal remove (--id ID \| --on DATE --title TEXT) [--yes]` | Delete an event (whole series if recurring); prompts unless `--yes` |
+| `famcal shopping-new "<TITLE>"` | Create a shopping list, then refresh caches |
+| `famcal shopping-add <LIST> "<ITEM>"` | Add an item to a shopping list (by ID/title from cache) |
+| `famcal shopping-toggle <LIST> <ITEM>` | Toggle a shopping item checked/unchecked |
+| `famcal shopping-remove <LIST> [ITEM] [--yes]` | Delete a shopping item, or the whole list |
+| `famcal memo-add "<TEXT>"` / `famcal memo-remove <ID-or-title> [--yes]` | Create/delete a memo |
 | `famcal notify [--lead MINUTES] [--dry-run] [--json]` | Desktop notification 30 min before each timed event (deduped via `notify-state.json`) |
 | `famcal config [--json]` | Show effective config (groups/images toggles + sync window from `config.toml`) |
 | `famcal images [--json]` | Pull family photo + avatar into `<cache>/images/` (honours `groups.images`) |
@@ -114,7 +119,8 @@ event writes with photo attach (`add`/`edit`/`remove`, verified by live
 create→edit→delete round-trips), `notify`, `members`, `.ics` export,
 HTTP `serve`, `doctor`, and completions/man pages. Verified against the
 Python sync (identical `eventsByDay` on live data). ICS sync was removed
-(API-only); shopping/task/memo writes remain unported.
+(API-only); shopping/memo writes added via the generic record
+endpoints (task/trip/recipe writes not yet — no live samples to model).
 The Omarchy plugin's systemd timers now run this binary (`famcal sync` /
 `famcal notify`); its Python scripts are removed. See
 [docs/usage.md](docs/usage.md#status-and-roadmap).

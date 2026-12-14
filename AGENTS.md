@@ -19,5 +19,7 @@ behavior, roadmap), [docs/design.md](docs/design.md) (design decisions,
 reverse-engineering findings, dead ends, verification evidence).
 
 Keep README/docs in sync when commands, defaults, or the cache format change.
-Shopping/task/memo writes are not ported yet; ICS sync intentionally
-removed (API-only) — see docs/usage.md.
+Shopping/memo writes are ported (generic record CRUD; live verification
+pending the server create quota resetting); task/trip/recipe writes are
+not ported yet. ICS sync intentionally removed (API-only) — see
+docs/usage.md.

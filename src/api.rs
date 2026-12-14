@@ -1152,6 +1152,103 @@ pub fn build_delete_payload(data_id: &Value) -> Value {
     json!({"dataID": data_id, "deleteType": "allEvents"})
 }
 
+/// Shopping lists are unified records (`dataType: 0`, `dataShowType:
+/// "shopping"`, `tskIsList: 1`) written through the same generic
+/// create/edit/delete endpoints as events; field defaults/types mirror
+/// the live records returned by calendarsShow. Items are child records
+/// (`tskIsList: 0`, `tskForeignID` = the list's dataID,
+/// `tskStatus` 0/1 = unchecked/checked).
+pub fn build_shopping_list_payload(title: &str) -> Value {
+    json!({
+        "dataTitle": title,
+        "dataType": 0,
+        "dataShowType": "shopping",
+        "dataHasDeleted": 0,
+        "evRepeatCount": 0,
+        "evRepeatIsAllDay": 0,
+        "groupSortNumber": 0,
+        "tskHaveAlert": 0,
+        "tskIsList": 1,
+        "tskIsProject": 0,
+        "tskIsRepeat": 0,
+        "tskListSortNumber": 0,
+        "tskPriorityIndex": 0,
+        "tskProjectSortType": 0,
+        "tskRepeatCycle": 1,
+        "tskRepeatType": 0,
+        "tskShowCompleted": 1,
+        "tskStatus": 10,
+        "child": [],
+    })
+}
+
+pub fn build_shopping_item_payload(list_id: &Value, title: &str) -> Value {
+    json!({
+        "dataTitle": title,
+        "dataType": 0,
+        "dataShowType": "shopping",
+        "dataHasDeleted": false,
+        "tskForeignID": list_id,
+        "tskIsList": false,
+        "tskListSortNumber": 0,
+        "tskPriorityIndex": 0,
+        "tskProjectSortType": 0,
+        "tskStatus": 0,
+        "child": [],
+    })
+}
+
+/// Memo create payload (`dataType: 1`): body text in `dataContent`,
+/// `dataDate` is the YYYY-MM-DD day the memo belongs to.
+pub fn build_memo_payload(content: &str, date: &str) -> Value {
+    json!({
+        "dataType": 1,
+        "dataShowType": "memo",
+        "dataContent": content,
+        "dataDate": date,
+        "comments": [],
+    })
+}
+
+/// Item check/uncheck edit: start from the item's full live record (so
+/// untouched fields survive the edit), flip `tskStatus`, and add the
+/// server-required `editType: "allEvents"`.
+pub fn build_item_status_edit(detail: &Value, data_id: &Value, done: bool) -> Value {
+    let status = if done { 1 } else { 0 };
+    if let Some(obj) = detail.as_object() {
+        let mut out = obj.clone();
+        out.insert("tskStatus".to_string(), json!(status));
+        out.insert("editType".to_string(), json!("allEvents"));
+        if !out.contains_key("dataID") {
+            out.insert("dataID".to_string(), data_id.clone());
+        }
+        return Value::Object(out);
+    }
+    json!({"dataID": data_id, "editType": "allEvents", "tskStatus": status})
+}
+
+/// Find a record by dataID anywhere in a calendarsShow payload
+/// (top-level dataDetail records and nested child items included).
+pub fn find_record_by_id(value: &Value, data_id: &str) -> Option<Value> {
+    if let Some(obj) = value.as_object() {
+        if obj.get("dataID").and_then(scalar_string).as_deref() == Some(data_id) {
+            return Some(value.clone());
+        }
+        for v in obj.values() {
+            if let Some(found) = find_record_by_id(v, data_id) {
+                return Some(found);
+            }
+        }
+    } else if let Some(items) = value.as_array() {
+        for item in items {
+            if let Some(found) = find_record_by_id(item, data_id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 /// Bundle recurrence builder: `RRULE:FREQ=X;INTERVAL=1[;UNTIL=ms][;COUNT=n]`.
 pub fn build_rrule(freq: &str, until_ms: Option<i64>, count: Option<u32>) -> ApiResult<String> {
     let f = freq.trim().to_uppercase();
@@ -1542,6 +1639,23 @@ impl FamCalClient {
             None,
             true,
         )
+    }
+
+    /// Fetch one record's full live detail (top-level or nested child
+    /// item) via the calendarsShow chunk covering `date`.
+    pub fn fetch_record_detail(
+        &mut self,
+        date: NaiveDate,
+        data_id: &str,
+    ) -> ApiResult<Option<Value>> {
+        for (start, end) in month_chunks(date, date) {
+            let resp = self.calendars_show(&start, &end)?;
+            let data = unwrap_payload(&resp);
+            if let Some(found) = find_record_by_id(data, data_id) {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
     }
 
     fn ensured_login(&mut self) -> ApiResult<()> {
@@ -2103,6 +2217,57 @@ mod tests {
         assert_eq!(e.items[0].done, Some(true));
         assert_eq!(e.items[1].title, "Detail only");
         assert_eq!(e.items[1].done, Some(false));
+    }
+
+    #[test]
+    fn shopping_and_memo_payload_shapes() {
+        let list = build_shopping_list_payload("Groceries");
+        assert_eq!(list["dataTitle"], "Groceries");
+        assert_eq!(list["dataType"], 0);
+        assert_eq!(list["dataShowType"], "shopping");
+        assert_eq!(list["tskIsList"], 1);
+        assert_eq!(list["tskStatus"], 10);
+        assert_eq!(list["child"], json!([]));
+
+        let item = build_shopping_item_payload(&json!("list-1"), "Milk");
+        assert_eq!(item["dataTitle"], "Milk");
+        assert_eq!(item["tskForeignID"], "list-1");
+        assert_eq!(item["tskIsList"], false);
+        assert_eq!(item["tskStatus"], 0);
+
+        let memo = build_memo_payload("Call the plumber", "2026-12-14");
+        assert_eq!(memo["dataType"], 1);
+        assert_eq!(memo["dataShowType"], "memo");
+        assert_eq!(memo["dataContent"], "Call the plumber");
+        assert_eq!(memo["dataDate"], "2026-12-14");
+    }
+
+    #[test]
+    fn item_status_edit_preserves_fields_and_flips() {
+        let detail = json!({
+            "dataID": "item-1", "dataTitle": "Milk", "tskStatus": 0,
+            "tskPriorityIndex": 2, "tskForeignID": "list-1", "custom": "keep"
+        });
+        let payload = build_item_status_edit(&detail, &json!("item-1"), true);
+        assert_eq!(payload["tskStatus"], 1);
+        assert_eq!(payload["editType"], "allEvents");
+        assert_eq!(payload["tskPriorityIndex"], 2);
+        assert_eq!(payload["custom"], "keep");
+        assert_eq!(payload["dataID"], "item-1");
+    }
+
+    #[test]
+    fn find_record_by_id_searches_children() {
+        let payload = json!({
+            "calendarsShow": {"2026-12-14": {"shopping": [{"dataID": "l1"}]}},
+            "dataDetail": [{
+                "dataID": "l1", "dataShowType": "shopping",
+                "child": [{"dataID": "i1", "dataTitle": "Milk"}]
+            }]
+        });
+        let found = find_record_by_id(&payload, "i1").unwrap();
+        assert_eq!(found["dataTitle"], "Milk");
+        assert!(find_record_by_id(&payload, "missing").is_none());
     }
 
     #[test]
